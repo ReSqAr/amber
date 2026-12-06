@@ -3,8 +3,8 @@ use crate::repository::traits::Local;
 use crate::utils::errors::InternalError;
 use crate::utils::fs::{Capability, link};
 use crate::utils::path::RepoPath;
-use filetime::{FileTime, set_file_times};
 use log::debug;
+use std::fs::FileTimes;
 use std::path::Path;
 use tokio::{fs, task};
 use uuid::Uuid;
@@ -79,11 +79,11 @@ pub async fn forced_atomic_link(
     fs::set_permissions(&staging_path, permissions).await?;
     debug!("set permissions for {}", staging_path.display());
 
-    let accessed_time = FileTime::from_last_access_time(&metadata);
-    let modified_time = FileTime::from_last_modification_time(&metadata);
+    let times = FileTimes::new()
+        .set_accessed(metadata.accessed()?)
+        .set_modified(metadata.modified()?);
     let staging_path_clone = staging_path.clone();
-    task::spawn_blocking(move || set_file_times(&staging_path_clone, accessed_time, modified_time))
-        .await??;
+    task::spawn_blocking(move || std::fs::set_times(&staging_path_clone, times)).await??;
     debug!("set file times for {}", staging_path.display());
 
     // atomically over-write the file - we trust upstream that the

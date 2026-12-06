@@ -17,7 +17,7 @@ impl Write for ChannelWriter {
         let data = buf.to_vec();
         self.sender
             .send(data)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "Channel closed"))?;
+            .map_err(|_| std::io::Error::other("Channel closed"))?;
         Ok(buf.len())
     }
 
