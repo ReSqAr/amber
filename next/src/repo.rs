@@ -135,9 +135,21 @@ impl Blobs {
         Ok(dir.join(format!("{}.{n}", std::process::id())))
     }
 
-    /// Removes the staging area if nothing is left in it.
+    /// Removes what an interrupted run left in the staging area, and the
+    /// area itself if nothing remains. Only files a day old are taken for
+    /// leftovers: another process may be moving blobs in right now.
     pub fn tidy(&self) {
-        let _ = fs::remove_dir(self.dir.join("staging"));
+        let dir = self.dir.join("staging");
+        let stale = |entry: &fs::DirEntry| {
+            let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
+            Some(modified.elapsed().ok()? > std::time::Duration::from_secs(24 * 60 * 60))
+        };
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if stale(&entry) == Some(true) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(dir);
     }
 
     /// Share content between the tree and the store by hard link only,

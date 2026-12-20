@@ -1,0 +1,70 @@
+# An end-to-end run of amber-next at a realistic size: a photo-like tree is
+# generated, added, pushed to an S3 bucket and to a second machine over SSH,
+# pulled back elsewhere, changed, damaged and repaired - and every result is
+# compared with checksums the test computed itself.
+#
+#   docker compose -f next/soak/docker-compose.yml up --build \
+#       --abort-on-container-exit --exit-code-from driver
+#   docker compose -f next/soak/docker-compose.yml down -v      # frees the disk
+#
+# SIZE_GB (default 100) sets how much data is generated. The run needs about
+# four times that on disk: the tree, the bucket, the SSH peer and a second
+# repository. See README.md here for the knobs and for running it against a
+# real bucket (Hetzner Object Storage).
+
+x-amber: &amber
+  build:
+    context: ../..
+    dockerfile: next/soak/Dockerfile
+  image: amber-next-soak
+
+services:
+  # A local S3 server that keeps each object as a plain file, which lets the
+  # test look at the bucket without going through amber or S3 at all.
+  s3:
+    image: versity/versitygw:latest
+    environment:
+      ROOT_ACCESS_KEY: soak
+      ROOT_SECRET_KEY: soaksoaksoak
+    command: ["--port", ":7070", "posix", "/bucket"]
+    volumes:
+      - bucket:/bucket
+
+  # A second machine, reached over SSH, with a repository of its own.
+  peer:
+    <<: *amber
+    command:
+      - sh
+      - -c
+      - |
+        [ -d /data/peer/.amb ] || { mkdir -p /data/peer && amber-next -C /data/peer init peer; }
+        ssh-keygen -A && exec /usr/sbin/sshd -D -e
+    volumes:
+      - peer:/data
+
+  driver:
+    <<: *amber
+    depends_on: [s3, peer]
+    command: ["soak"]
+    environment:
+      SIZE_GB: ${SIZE_GB:-100}
+      WORK: /work
+      S3_URL: s3://amber/photos
+      # Where the test can see the bucket and the peer's tree as plain files.
+      BUCKET_DIR: /bucket/amber
+      PEER: root@peer:/data/peer
+      PEER_DIR: /peer/peer
+      AWS_ACCESS_KEY_ID: soak
+      AWS_SECRET_ACCESS_KEY: soaksoaksoak
+      AWS_ENDPOINT: http://s3:7070
+      AWS_ALLOW_HTTP: "true"
+      AWS_REGION: us-east-1
+    volumes:
+      - work:/work
+      - bucket:/bucket
+      - peer:/peer:ro
+
+volumes:
+  work:
+  bucket:
+  peer:

@@ -7,8 +7,17 @@ repository format.
 
 It covers `init`, `add`, `status`, `missing`, `orphaned`, `remove`, `move`,
 `fsck`, `sync`, `push`, `pull`, `remote`, `config set-name` and `serve`, with
-a progress bar and a log file per run. About 3,600 lines, against roughly
-20,000.
+a progress bar and a log file per run - the same commands, flags and output
+as today. About 4,000 lines, against roughly 20,000.
+
+Two things say whether it could replace the current implementation:
+
+- **The existing integration tests pass against it.** All 101 cases in
+  `tests/integration_*.rs` are read from the original files and run against
+  this binary ([`tests/ported.rs`](tests/ported.rs)) - see
+  [Parity](#parity-with-the-current-amber).
+- **An end-to-end run at size**, with a local S3 server and a second machine
+  over SSH, is one `docker compose` command: [`soak/`](soak/README.md).
 
 ## What is different
 
@@ -44,8 +53,9 @@ as immutable segments (`.amb/log/<origin>/<first>-<last>`), which is all a
 second repository needs to join. Nothing is ever rewritten, so concurrent
 writers need no lock. As today, a blob is fetched from where it was uploaded
 (a rename moves nothing), a name is never overwritten (new content for a path
-goes beside the old as `Photo.3f2a91c0.jpg`), and names an object key cannot
-hold are escaped. Unlike today, non-ASCII names are kept as they are.
+goes beside the old as `Photo.3f2a91c0.jpg`), names differing only in case
+are kept apart, and names outside a conservative ASCII set are escaped
+exactly as today (`Übersicht` becomes `--c3-9cbersicht`).
 
 **Transfers run in parallel.** Eight blobs at a time between repositories -
 over SSH on eight connections that only touch the blob store, beside the one
@@ -91,9 +101,10 @@ difference above is everything around the hashing.
 
 The S3 backend was run against `rclone serve s3` on localhost: 20,000 files
 and two 64 MB multipart uploads pushed in 5.6 s, checked, and pulled into a
-second repository in 4.7 s with byte-identical trees. It has not been run
-against a real provider, and the pipe protocol has not been run over a real
-SSH connection - only over a local command.
+second repository in 4.7 s with byte-identical trees. The [soak test](soak/README.md)
+has since run both the S3 backend (against VersityGW) and the wire protocol
+over real SSH. Neither has been run against a real provider or over a real
+network.
 
 ## A convergence bug this design avoids
 
@@ -107,18 +118,55 @@ against. Reproduced with the current binary. Here the tombstone keeps the
 removal's stamp
 (`repositories_converge_whatever_order_they_hear_things_in`).
 
+## Parity with the current amber
+
+`cargo test -p amber-next --test ported` runs the scripts of the original
+integration tests, unchanged, against this binary: 99 cases pass as written,
+the two `--prefer-ref-links` cases are skipped on a filesystem without
+reflinks (as they are in the original suite), and one case has three
+assertions adapted. A case added to `tests/` and not listed in `ported.rs`
+fails the build of that test.
+
+The runner translates how remotes are reached, because that is the part
+that was redesigned:
+
+| the scripts say | this binary is given |
+|---|---|
+| `remote add store rclone :local:/path` | `remote add store dir /path` (a bucket is `s3 s3://bucket/prefix`) |
+| `remote add x ssh user:pw@host:port/` and a built-in SSH server | `remote add x command "amber-next serve /path"`; real use is `ssh user@host:/path`, which runs the system `ssh` |
+
+What behaves differently on purpose:
+
+- **`fsck <store>` checks a store against its listing** - every blob under
+  its name, at its size - without downloading it or needing a local copy.
+  That is the adapted case (`rclone_fsck_local_no_files`: a repository
+  holding none of the blobs can still check the store). The price: content
+  of the right length that is wrong goes unnoticed until it is fetched,
+  where every blob is verified. The original "corrupted file" case passes
+  because its corruption changes the length.
+- **`mv` of a directory onto a file that is in the way** leaves that one
+  file alone - tracked and on disk under its old name - and moves the rest.
+  Today the move is recorded and only the file on disk stays behind.
+- **`rm --hard` decides "was this modified?"** from the scan cache where
+  size and modification time still match, and reads the file only otherwise.
+- `--rclone-transfers` and `--rclone-checkers` are gone with rclone.
+
 ## What is not here
 
 - Migration from an existing repository or an existing rclone store.
 - Windows, by decision.
-- A real-world run: actual SSH, an actual S3 provider, 400 GB.
+- A run against a real S3 provider, and one at 400 GB. The soak test has
+  been run at 5 GB against a local S3 server and real SSH; pointing it at
+  Hetzner Object Storage is a matter of four environment variables
+  ([`soak/README.md`](soak/README.md)).
+- Taking in files that something else put into a bucket. A bucket can be
+  read by anything, but only amber adds to it.
 - `--transfers` and friends: the degree of parallelism is a constant.
 - Resuming inside a large file. An interrupted transfer repeats the blobs
   that were in flight, not the ones that arrived.
 - Protection against two repositories uploading different content under the
   same new name at the same moment. The loser's blob fails verification when
   fetched, and `fsck` of a store compares names and sizes, not content.
-- Names that differ only in case, for stores on case-insensitive filesystems.
 - Compaction and compression of a store's log segments (about 100 bytes per
   event today).
 - The progress display is one bar per phase - no per-file lines.
