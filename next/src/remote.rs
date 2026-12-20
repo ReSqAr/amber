@@ -67,9 +67,10 @@ pub enum Spec {
     S3(String),
 }
 
-/// Connects to a remote. `name` is what a store is called if this is the
-/// first anyone hears of it.
-pub fn connect(spec: &Spec, name: &str) -> Result<Box<dyn Remote>> {
+/// Connects to a remote of the repository `local`. `name` is what the
+/// remote is called there: the keys to a bucket are filed under it, and a
+/// store takes it as its own name if this is the first anyone hears of it.
+pub fn connect(spec: &Spec, name: &str, local: &RepoId) -> Result<Box<dyn Remote>> {
     match spec {
         Spec::Local(path) => Ok(Box::new(Repo::open(path.as_ref())?)),
         Spec::Command(command) => Ok(Box::new(crate::wire::Client::spawn(command)?)),
@@ -78,7 +79,8 @@ pub fn connect(spec: &Spec, name: &str) -> Result<Box<dyn Remote>> {
             Ok(Box::new(Bucket::open(Box::new(objects), name)?))
         }
         Spec::S3(url) => {
-            let objects = crate::objects::S3::new(url)?;
+            let settings = crate::credentials::lookup(local, name)?;
+            let objects = crate::objects::S3::new(url, &settings)?;
             Ok(Box::new(Bucket::open(Box::new(objects), name)?))
         }
     }

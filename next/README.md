@@ -57,6 +57,24 @@ goes beside the old as `Photo.3f2a91c0.jpg`), names differing only in case
 are kept apart, and names outside a conservative ASCII set are escaped
 exactly as today (`Übersicht` becomes `--c3-9cbersicht`).
 
+**The keys to a bucket stay on the machine.** They are read from
+`~/.config/amber/remotes.toml` (`$XDG_CONFIG_HOME` is honoured), one section
+per repository and remote, and the file is refused unless only its owner can
+read it. The repository itself records nothing but `s3://bucket/prefix`: its
+log travels to other repositories and into the bucket.
+
+```toml
+[504c27958e6f4746b8f251fa20c84f59.offsite]      # repository id . remote name
+endpoint = "https://fsn1.your-objectstorage.com"
+region = "fsn1"
+access_key_id = "..."
+secret_access_key = "..."
+```
+
+`init` prints the repository's id, and a command that finds no keys prints
+the section to fill in. Anything a section leaves out - or everything, if
+there is no section - is taken from the `AWS_*` environment variables.
+
 **Transfers run in parallel.** Eight blobs at a time between repositories -
 over SSH on eight connections that only touch the blob store, beside the one
 that owns the database - and sixteen requests at a time against S3, with

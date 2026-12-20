@@ -1,5 +1,6 @@
 use amber_next::bucket::store_name;
-use amber_next::model::{Entry, Event, RelPath};
+use amber_next::credentials;
+use amber_next::model::{Entry, Event, RelPath, RepoId};
 use amber_next::ops::{self, Selector};
 use amber_next::remote::{self, Remote, Spec};
 use amber_next::repo::Repo;
@@ -8,6 +9,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+
+/// Only a bucket's keys depend on whose remote it is.
+const NOBODY: RepoId = RepoId([0; 16]);
 
 fn init(name: &str) -> (TempDir, Repo) {
     let dir = TempDir::new().unwrap();
@@ -200,7 +204,7 @@ fn push_and_pull_with_a_repository_on_this_machine() {
 
 #[test]
 fn push_and_pull_over_a_pipe() {
-    push_pull_roundtrip(|dir| remote::connect(&serve_command(dir), "store").unwrap());
+    push_pull_roundtrip(|dir| remote::connect(&serve_command(dir), "store", &NOBODY).unwrap());
 }
 
 #[test]
@@ -221,7 +225,7 @@ fn a_blob_that_is_not_what_it_claims_is_refused() {
     fs::set_permissions(&blob_path, permissions).unwrap();
     fs::write(&blob_path, "eno").unwrap();
 
-    let mut remote = remote::connect(&serve_command(&b_dir), "store").unwrap();
+    let mut remote = remote::connect(&serve_command(&b_dir), "store", &NOBODY).unwrap();
     let error = remote::push(&a, remote.as_mut(), &[]).unwrap_err();
     assert!(
         format!("{error:#}").contains("failed to be verified"),
@@ -388,7 +392,7 @@ fn two_repositories_meet_through_a_store() {
     write(a_dir.path(), "dir/two.txt", "two");
     add(&a);
 
-    let mut store = remote::connect(&spec, "store").unwrap();
+    let mut store = remote::connect(&spec, "store", &NOBODY).unwrap();
     assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 2);
     assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 0);
     drop(store);
@@ -402,7 +406,7 @@ fn two_repositories_meet_through_a_store() {
     );
 
     // A fresh connection reads everything back from the objects alone.
-    let mut store = remote::connect(&spec, "store").unwrap();
+    let mut store = remote::connect(&spec, "store", &NOBODY).unwrap();
     assert_eq!(remote::pull(&c, store.as_mut(), &[]).unwrap(), 2);
     assert_eq!(tree(&a), tree(&c));
 
@@ -413,7 +417,7 @@ fn two_repositories_meet_through_a_store() {
     remote::push(&c, store.as_mut(), &[]).unwrap();
     drop(store);
 
-    let mut store = remote::connect(&spec, "store").unwrap();
+    let mut store = remote::connect(&spec, "store", &NOBODY).unwrap();
     assert_eq!(remote::pull(&a, store.as_mut(), &[]).unwrap(), 1);
     assert_eq!(tree(&a), tree(&c));
     assert!(!a_dir.path().join("one.txt").exists());
@@ -431,7 +435,7 @@ fn a_store_never_overwrites_and_never_moves_what_it_holds() {
     let store_dir = TempDir::new().unwrap();
     let stored = store_dir.path().join("store");
     let spec = Spec::Dir(stored.display().to_string());
-    let mut store = remote::connect(&spec, "store").unwrap();
+    let mut store = remote::connect(&spec, "store", &NOBODY).unwrap();
 
     write(a_dir.path(), "photo.tar.gz", "first");
     write(a_dir.path(), "keep.txt", "keep");
@@ -493,7 +497,8 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
     let (a_dir, a) = init("a");
     let store_dir = TempDir::new().unwrap();
     let stored = store_dir.path().join("store");
-    let mut store = remote::connect(&Spec::Dir(stored.display().to_string()), "store").unwrap();
+    let mut store =
+        remote::connect(&Spec::Dir(stored.display().to_string()), "store", &NOBODY).unwrap();
     write(a_dir.path(), "one.txt", "one");
     write(a_dir.path(), "two.txt", "two");
     add(&a);
@@ -570,4 +575,35 @@ fn moving_and_removing_files() {
     ops::rm(&a, &[select("2019")], true).unwrap();
     assert!(!dir.path().join("2019/album/one.txt").exists());
     assert!(files(&a).is_empty());
+}
+
+#[test]
+fn keys_are_read_per_repository_and_remote_from_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("remotes.toml");
+    let (mine, other) = (RepoId([7; 16]), RepoId([8; 16]));
+    assert_eq!(credentials::read(&file, &mine, "offsite").unwrap(), None);
+
+    let text = format!(
+        "{}\n[{mine}.\"second one\"]\nregion = \"hel1\"\n",
+        credentials::template(&mine, "offsite").replace("\"...\"", "\"x\"")
+    );
+    fs::write(&file, text).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = credentials::read(&file, &mine, "offsite").unwrap_err();
+    assert!(refused.to_string().contains("chmod 600"), "{refused}");
+
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let offsite = credentials::read(&file, &mine, "offsite").unwrap().unwrap();
+    assert_eq!(offsite.secret_access_key.as_deref(), Some("x"));
+    assert_eq!(offsite.region.as_deref(), Some("x"));
+    let second = credentials::read(&file, &mine, "second one")
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.region.as_deref(), Some("hel1"));
+    assert_eq!(second.access_key_id, None);
+    assert_eq!(credentials::read(&file, &mine, "elsewhere").unwrap(), None);
+    assert_eq!(credentials::read(&file, &other, "offsite").unwrap(), None);
+    assert!(!format!("{offsite:?}").contains("secret_access_key"));
 }

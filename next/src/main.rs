@@ -116,7 +116,7 @@ fn connect(repo: &Repo, name: &str) -> Result<Box<dyn remote::Remote>> {
         .store
         .get_remote(name)?
         .with_context(|| format!("connection {name} not found"))?;
-    remote::connect(&spec, name)
+    remote::connect(&spec, name, &repo.id())
 }
 
 fn label(state: State) -> &'static str {
@@ -263,8 +263,8 @@ fn main() -> Result<()> {
     // The two commands that do not work on an existing repository here.
     match cli.command {
         Cmd::Init { name } => {
-            Repo::init(&cwd, &name)?;
-            println!("initialised repository {name}");
+            let repo = Repo::init(&cwd, &name)?;
+            println!("initialised repository {name} ({})", repo.id());
             return Ok(());
         }
         Cmd::Serve { path, data } => {
@@ -461,7 +461,7 @@ fn main() -> Result<()> {
                 other => bail!("unknown kind of remote: {other}"),
             };
             // Make sure it answers, and is no stranger, before writing it down.
-            let mut remote = remote::connect(&spec, &name)?;
+            let mut remote = remote::connect(&spec, &name, &repo.id())?;
             let info = remote.info()?;
             if !related(&repo, remote.as_mut())? {
                 bail!(

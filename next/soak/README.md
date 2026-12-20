@@ -85,8 +85,10 @@ docker compose -f next/soak/docker-compose.yml run --rm --no-deps \
 
 (`fsn1`, `nbg1` or `hel1`, wherever the bucket lives.) This has not been
 run: it needs an account. It is the same configuration a real repository
-would use - `amber-next remote add offsite s3 s3://my-bucket/photos` with
-those four `AWS_*` variables in the environment.
+would use, except that there the endpoint and keys belong in
+`~/.config/amber/remotes.toml` rather than the environment (see the main
+README); the test uses the environment because that is what a container is
+given.
 
 ## Result of the run made while writing this
 

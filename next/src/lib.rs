@@ -3,6 +3,7 @@
 //! abstraction and a protocol that runs over a pipe.
 
 pub mod bucket;
+pub mod credentials;
 pub mod model;
 pub mod objects;
 pub mod ops;
