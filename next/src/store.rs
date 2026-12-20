@@ -27,6 +27,8 @@ const LOG: &str = "log";
 const FILES: &str = "files";
 /// Reduced: `blob ++ repo` -> [`BlobState`].
 const BLOBS: &str = "blobs";
+/// Reduced: `repo ++ name` -> the blob a store keeps under that name.
+const NAMES: &str = "names";
 /// Reduced: repo -> [`RepoState`].
 const REPOS: &str = "repos";
 /// Local: path -> [`Seen`].
@@ -36,7 +38,7 @@ const VV: &str = "vv";
 /// Local odds and ends: this repository's id, its clock, its remotes.
 const META: &str = "meta";
 
-const TABLES: [&str; 7] = [LOG, FILES, BLOBS, REPOS, SEEN, VV, META];
+const TABLES: [&str; 8] = [LOG, FILES, BLOBS, NAMES, REPOS, SEEN, VV, META];
 
 const KEY_ID: &[u8] = b"id";
 const KEY_HLC: &[u8] = b"hlc";
@@ -58,6 +60,10 @@ fn log_key(origin: &RepoId, seq: u64) -> [u8; 24] {
     key[..16].copy_from_slice(&origin.0);
     key[16..].copy_from_slice(&seq.to_be_bytes());
     key
+}
+
+fn name_key(repo: &RepoId, name: &str) -> Vec<u8> {
+    [&repo.0[..], name.as_bytes()].concat()
 }
 
 fn options() -> Options {
@@ -321,7 +327,7 @@ impl Store {
             let (file, blob) = match &e.event {
                 Event::Add { path, blob, size } => (
                     Some((path, Some(*blob))),
-                    Some((e.origin, *blob, *size, true)),
+                    Some((e.origin, *blob, *size, true, &None)),
                 ),
                 Event::File { path, blob } => (Some((path, *blob)), None),
                 Event::Blob {
@@ -329,7 +335,8 @@ impl Store {
                     blob,
                     size,
                     present,
-                } => (None, Some((*repo, *blob, *size, *present))),
+                    at,
+                } => (None, Some((*repo, *blob, *size, *present, at))),
                 Event::Repo { repo, name } => {
                     if wins(repos.get_mut(repo).expect("looked up"), stamp) {
                         let state = RepoState {
@@ -346,15 +353,21 @@ impl Store {
             {
                 batch.put_cf(self.cf(FILES), path, enc(&FileState { stamp, blob })?);
             }
-            if let Some((repo, blob, size, present)) = blob {
+            if let Some((repo, blob, size, present, at)) = blob {
                 let key = blob_key(&blob, &repo);
                 if wins(blobs.get_mut(&key).expect("looked up"), stamp) {
                     let state = BlobState {
                         stamp,
                         size,
                         present,
+                        at: at.clone(),
                     };
                     batch.put_cf(self.cf(BLOBS), key, enc(&state)?);
+                }
+                // A name, once used, stays used: nothing is ever uploaded
+                // over it, whatever became of the blob.
+                if let (true, Some(name)) = (present, at) {
+                    batch.put_cf(self.cf(NAMES), name_key(&repo, name), blob.0);
                 }
             }
         }
@@ -456,6 +469,34 @@ impl Store {
             .into_iter()
             .map(|s| s.filter(|s| s.present).map(|s| s.size))
             .collect())
+    }
+
+    /// The blob `repo`, a store, keeps under each of `names`.
+    pub fn named(&self, repo: &RepoId, names: &[String]) -> Result<Vec<Option<BlobId>>> {
+        let keys: Vec<Vec<u8>> = names.iter().map(|n| name_key(repo, n)).collect();
+        self.db
+            .batched_multi_get_cf(self.cf(NAMES), keys.iter(), false)
+            .into_iter()
+            .map(|r| match r? {
+                Some(bytes) => Ok(Some(BlobId(bytes[..].try_into().context("blob id")?))),
+                None => Ok(None),
+            })
+            .collect()
+    }
+
+    /// Every blob `repo` is recorded as holding.
+    pub fn blobs_of(&self, repo: &RepoId) -> Result<Vec<(BlobId, BlobState)>> {
+        let mut blobs = Vec::new();
+        for item in self.db.iterator_cf(self.cf(BLOBS), IteratorMode::Start) {
+            let (k, v) = item?;
+            if k.len() == 48 && k[32..] == repo.0 {
+                let state: BlobState = dec(&v)?;
+                if state.present {
+                    blobs.push((BlobId(k[..32].try_into().expect("32 bytes")), state));
+                }
+            }
+        }
+        Ok(blobs)
     }
 
     /// The repositories that hold `blob`.

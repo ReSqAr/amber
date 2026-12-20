@@ -9,20 +9,28 @@
 //! a blob follows its message as raw bytes. Every request is answered, in
 //! order. Writes are not waited for one by one: the client keeps sending and
 //! collects the answers a window at a time.
+//!
+//! Blobs travel on connections of their own, several at once. A data
+//! connection is the same command with `--data`: it reads and writes the
+//! blob store and never opens the database, so any number can run beside the
+//! one connection that does.
 
-use crate::model::{BlobId, Entry, Event, Info, VersionVector};
-use crate::remote::Remote;
-use crate::repo::Repo;
+use crate::model::{BlobId, Entry, Info, VersionVector};
+use crate::remote::{Remote, TRANSFERS, Wanted, present};
+use crate::repo::{Blobs, Repo};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many answers may be outstanding. They are a few bytes each, so the
 /// pipe holding them can never fill up and stall the server.
 const WINDOW: usize = 64;
+/// How many blobs a data connection asks for at a time.
+const FETCH: usize = 16;
 const MAX_MESSAGE: u32 = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -37,12 +45,14 @@ enum Request {
         blob: BlobId,
         size: u64,
     },
-    /// Records the blobs put since the last one.
-    PutBlobsEnd,
     /// Answered with `Blob` and that many bytes.
     GetBlob {
         blob: BlobId,
     },
+    /// Records those of the blobs that data connections delivered.
+    Record(Vec<(BlobId, u64)>),
+    /// Answered with `Checked`.
+    Fsck,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +61,7 @@ enum Response {
     VersionVector(VersionVector),
     Events(Vec<Entry>),
     Blob { size: u64 },
+    Checked { checked: u64, lost: u64 },
     Done,
     Error(String),
 }
@@ -81,16 +92,17 @@ fn read_message<T: DeserializeOwned>(r: &mut impl Read) -> Result<Option<T>> {
 
 /// Reads a blob's bytes off the stream, all of them, whatever becomes of
 /// them - the next message starts right behind.
-fn read_blob(repo: &Repo, blob: &BlobId, size: u64, r: &mut impl Read) -> Result<()> {
+fn read_blob(blobs: &Blobs, blob: &BlobId, size: u64, r: &mut impl Read) -> Result<()> {
     let mut body = r.take(size);
-    let result = repo.ingest(blob, size, &mut body);
+    let result = blobs.ingest(blob, size, &mut body);
     io::copy(&mut body, &mut io::sink())?;
     result
 }
 
 // ---- client ---------------------------------------------------------------
 
-pub struct Client {
+/// One running command and the pipes to it.
+struct Connection {
     child: Child,
     tx: Option<BufWriter<ChildStdin>>,
     rx: BufReader<ChildStdout>,
@@ -100,8 +112,8 @@ pub struct Client {
     failed: Option<anyhow::Error>,
 }
 
-impl Client {
-    pub fn spawn(command: &str) -> Result<Self> {
+impl Connection {
+    fn spawn(command: &str) -> Result<Self> {
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(command)
@@ -151,6 +163,14 @@ impl Client {
         Ok(())
     }
 
+    fn settle(&mut self) -> Result<()> {
+        self.drain()?;
+        match self.failed.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// Sends a request and reads the first message of its answer.
     fn call(&mut self, request: &Request) -> Result<Response> {
         self.settle()?;
@@ -160,9 +180,63 @@ impl Client {
             response => Ok(response),
         }
     }
+
+    /// Sends the blobs `next` hands out until there are none left.
+    fn send(&mut self, from: &Repo, blobs: &[Wanted], next: &AtomicUsize) -> Result<()> {
+        while let Some(w) = blobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let mut file = File::open(from.blob_path(&w.blob))?;
+            self.post(&Request::PutBlob {
+                blob: w.blob,
+                size: w.size,
+            })?;
+            let sent = io::copy(&mut (&mut file).take(w.size), self.tx())?;
+            if sent != w.size {
+                bail!(
+                    "blob {} is {sent} bytes on disk, {} on record",
+                    w.blob,
+                    w.size
+                );
+            }
+            from.ui.inc(w.size);
+        }
+        self.settle()
+    }
+
+    /// Fetches the blobs `next` hands out until there are none left.
+    fn fetch(&mut self, into: &Repo, blobs: &[Wanted], next: &AtomicUsize) -> Result<()> {
+        loop {
+            let start = next.fetch_add(FETCH, Ordering::Relaxed);
+            let Some(batch) = blobs.get(start..(start + FETCH).min(blobs.len())) else {
+                return Ok(());
+            };
+            if batch.is_empty() {
+                return Ok(());
+            }
+            for w in batch {
+                write_message(self.tx(), &Request::GetBlob { blob: w.blob })?;
+            }
+            let mut failed = None;
+            for w in batch {
+                let result = match self.read()? {
+                    Response::Blob { size } => read_blob(&into.blobs, &w.blob, size, &mut self.rx),
+                    Response::Error(e) => Err(anyhow!("remote: {e}")),
+                    _ => bail!("unexpected answer to GetBlob"),
+                };
+                match result {
+                    Ok(()) => into.ui.inc(w.size),
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+    }
 }
 
-impl Drop for Client {
+impl Drop for Connection {
     fn drop(&mut self) {
         // Closing its stdin is how the server learns it is done.
         drop(self.tx.take());
@@ -170,16 +244,60 @@ impl Drop for Client {
     }
 }
 
+pub struct Client {
+    command: String,
+    control: Connection,
+    /// Opened when the first blob needs to travel.
+    data: Vec<Connection>,
+}
+
+impl Client {
+    pub fn spawn(command: &str) -> Result<Self> {
+        Ok(Self {
+            command: command.to_string(),
+            control: Connection::spawn(command)?,
+            data: Vec::new(),
+        })
+    }
+
+    /// Runs `work` on every data connection at once.
+    fn transfer(
+        &mut self,
+        count: usize,
+        work: impl Fn(&mut Connection) -> Result<()> + Sync,
+    ) -> Result<()> {
+        while self.data.len() < TRANSFERS.min(count) {
+            let command = format!("{} --data", self.command);
+            self.data.push(Connection::spawn(&command)?);
+        }
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .data
+                .iter_mut()
+                .map(|connection| s.spawn(|| work(connection)))
+                .collect();
+            let mut result = Ok(());
+            for handle in handles {
+                let joined = handle.join().expect("transfer panicked");
+                if result.is_ok() {
+                    result = joined;
+                }
+            }
+            result
+        })
+    }
+}
+
 impl Remote for Client {
     fn info(&mut self) -> Result<Info> {
-        match self.call(&Request::Info)? {
+        match self.control.call(&Request::Info)? {
             Response::Info(info) => Ok(info),
             _ => bail!("unexpected answer to Info"),
         }
     }
 
     fn version_vector(&mut self) -> Result<VersionVector> {
-        match self.call(&Request::VersionVector)? {
+        match self.control.call(&Request::VersionVector)? {
             Response::VersionVector(vv) => Ok(vv),
             _ => bail!("unexpected answer to VersionVector"),
         }
@@ -190,7 +308,7 @@ impl Remote for Client {
         theirs: &VersionVector,
         sink: &mut dyn FnMut(Vec<Entry>) -> Result<()>,
     ) -> Result<()> {
-        let mut response = self.call(&Request::EventsSince(theirs.clone()))?;
+        let mut response = self.control.call(&Request::EventsSince(theirs.clone()))?;
         loop {
             match response {
                 Response::Events(entries) => sink(entries)?,
@@ -198,108 +316,62 @@ impl Remote for Client {
                 Response::Error(e) => bail!("remote: {e}"),
                 _ => bail!("unexpected answer to EventsSince"),
             }
-            response = self.read()?;
+            response = self.control.read()?;
         }
     }
 
     fn apply(&mut self, entries: Vec<Entry>) -> Result<()> {
-        self.post(&Request::Apply(entries))
+        self.control.post(&Request::Apply(entries))
     }
 
     fn settle(&mut self) -> Result<()> {
-        self.drain()?;
-        match self.failed.take() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.control.settle()
     }
 
-    fn send_blobs(&mut self, from: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
-        for (blob, size) in blobs {
-            let mut file = File::open(from.blob_path(blob))?;
-            self.post(&Request::PutBlob {
-                blob: *blob,
-                size: *size,
-            })?;
-            let sent = io::copy(&mut (&mut file).take(*size), self.tx())?;
-            if sent != *size {
-                bail!("blob {blob} is {sent} bytes on disk, {size} on record");
-            }
-        }
-        self.post(&Request::PutBlobsEnd)
+    fn send_blobs(&mut self, from: &Repo, blobs: &[Wanted]) -> Result<()> {
+        let next = AtomicUsize::new(0);
+        let sent = self.transfer(blobs.len(), |connection| {
+            connection.send(from, blobs, &next)
+        });
+        // Whatever went wrong, what did arrive is recorded, so that trying
+        // again sends only the rest.
+        let delivered = blobs.iter().map(|w| (w.blob, w.size)).collect();
+        self.control.call(&Request::Record(delivered))?;
+        sent
     }
 
-    fn fetch_blobs(&mut self, into: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
-        self.settle()?;
-        for window in blobs.chunks(WINDOW) {
-            for (blob, _) in window {
-                write_message(self.tx(), &Request::GetBlob { blob: *blob })?;
-            }
-            let mut failed = None;
-            for (blob, _) in window {
-                let result = match self.read()? {
-                    Response::Blob { size } => read_blob(into, blob, size, &mut self.rx),
-                    Response::Error(e) => Err(anyhow!("remote: {e}")),
-                    _ => bail!("unexpected answer to GetBlob"),
-                };
-                if let Err(e) = result {
-                    failed.get_or_insert(e);
-                }
-            }
-            if let Some(e) = failed {
-                return Err(e);
-            }
+    fn fetch_blobs(&mut self, into: &Repo, blobs: &[Wanted]) -> Result<()> {
+        let next = AtomicUsize::new(0);
+        self.transfer(blobs.len(), |connection| {
+            connection.fetch(into, blobs, &next)
+        })
+    }
+
+    fn verify(&mut self, _local: &Repo) -> Result<(u64, u64)> {
+        match self.control.call(&Request::Fsck)? {
+            Response::Checked { checked, lost } => Ok((checked, lost)),
+            _ => bail!("unexpected answer to Fsck"),
         }
-        Ok(())
     }
 }
 
 // ---- server ---------------------------------------------------------------
 
-/// Answers requests about `repo` until the client hangs up.
-pub fn serve(mut repo: Repo, rx: impl Read, tx: impl Write) -> Result<()> {
+/// Answers requests until the client hangs up. Without a `repo` this is a
+/// data connection: blobs come and go, and nothing else is answered.
+pub fn serve(blobs: &Blobs, mut repo: Option<Repo>, rx: impl Read, tx: impl Write) -> Result<()> {
     let mut rx = BufReader::new(rx);
     let mut tx = BufWriter::new(tx);
-    let mut received: Vec<(BlobId, u64)> = Vec::new();
 
     while let Some(request) = read_message::<Request>(&mut rx)? {
         let answer = |r: Result<()>| match r {
             Ok(()) => Response::Done,
             Err(e) => Response::Error(format!("{e:#}")),
         };
-        let response = match request {
-            Request::Info => match repo.info() {
-                Ok(info) => Response::Info(info),
-                Err(e) => answer(Err(e)),
-            },
-            Request::VersionVector => Response::VersionVector(repo.store.version_vector()),
-            Request::EventsSince(theirs) => {
-                answer(repo.store.events_since(&theirs, &mut |entries| {
-                    write_message(&mut tx, &Response::Events(entries))
-                }))
-            }
-            Request::Apply(entries) => answer(repo.apply(entries)),
-            Request::PutBlob { blob, size } => {
-                let result = read_blob(&repo, &blob, size, &mut rx);
-                if result.is_ok() {
-                    received.push((blob, size));
-                }
-                answer(result)
-            }
-            Request::PutBlobsEnd => {
-                let events = received
-                    .drain(..)
-                    .map(|(blob, size)| Event::Blob {
-                        repo: repo.id(),
-                        blob,
-                        size,
-                        present: true,
-                    })
-                    .collect();
-                answer(repo.store.append(events, &[]))
-            }
-            Request::GetBlob { blob } => {
-                let opened = File::open(repo.blob_path(&blob))
+        let response = match (request, repo.as_mut()) {
+            (Request::PutBlob { blob, size }, _) => answer(read_blob(blobs, &blob, size, &mut rx)),
+            (Request::GetBlob { blob }, _) => {
+                let opened = File::open(blobs.path(&blob))
                     .and_then(|file| Ok((file.metadata()?.len(), file)));
                 match opened {
                     Ok((size, mut file)) => {
@@ -314,6 +386,38 @@ pub fn serve(mut repo: Repo, rx: impl Read, tx: impl Write) -> Result<()> {
                 flush_if_idle(&rx, &mut tx)?;
                 continue;
             }
+            (_, None) => answer(Err(anyhow!("a data connection only moves blobs"))),
+            (Request::Info, Some(repo)) => match repo.info() {
+                Ok(info) => Response::Info(info),
+                Err(e) => answer(Err(e)),
+            },
+            (Request::VersionVector, Some(repo)) => {
+                Response::VersionVector(repo.store.version_vector())
+            }
+            (Request::EventsSince(theirs), Some(repo)) => {
+                answer(repo.store.events_since(&theirs, &mut |entries| {
+                    write_message(&mut tx, &Response::Events(entries))
+                }))
+            }
+            (Request::Apply(entries), Some(repo)) => answer(repo.apply(entries)),
+            (Request::Record(delivered), Some(repo)) => {
+                // Only what really arrived: a blob a data connection refused
+                // was reported there, and must not be claimed here.
+                let wanted: Vec<Wanted> = delivered
+                    .into_iter()
+                    .filter(|(blob, _)| blobs.path(blob).exists())
+                    .map(|(blob, size)| Wanted {
+                        blob,
+                        size,
+                        path: Vec::new(),
+                    })
+                    .collect();
+                answer(repo.store.append(present(repo.id(), &wanted), &[]))
+            }
+            (Request::Fsck, Some(repo)) => match crate::ops::fsck(repo) {
+                Ok((checked, lost)) => Response::Checked { checked, lost },
+                Err(e) => answer(Err(e)),
+            },
         };
         write_message(&mut tx, &response)?;
         flush_if_idle(&rx, &mut tx)?;

@@ -3,16 +3,29 @@
 //! A remote is two things: a log to exchange entries with, and a place blobs
 //! can be sent to and fetched from. [`Remote`] is exactly that, and it is the
 //! only abstraction here - a repository on this machine implements it by
-//! being called directly, one elsewhere by speaking [`crate::wire`].
+//! being called directly, one elsewhere by speaking [`crate::wire`], and a
+//! bucket by being read and written as plain objects.
 
 use crate::bucket::Bucket;
-use crate::model::{BlobId, Entry, Event, Info, RelPath, VersionVector};
-use crate::repo::Repo;
+use crate::model::{BlobId, Entry, Event, Info, RelPath, RepoId, VersionVector};
+use crate::repo::{Repo, display, parallel};
 use crate::scan::{Mode, State, scan};
 use crate::store::CHUNK;
+use crate::ui::Unit;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// How many blobs are in flight at once.
+pub const TRANSFERS: usize = 8;
+
+/// A blob to transfer, and a file it belongs to - a store names it after one.
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub blob: BlobId,
+    pub size: u64,
+    pub path: RelPath,
+}
 
 pub trait Remote {
     fn info(&mut self) -> Result<Info>;
@@ -29,11 +42,15 @@ pub trait Remote {
     /// Waits until everything handed over so far has been taken in, and
     /// reports what went wrong with any of it.
     fn settle(&mut self) -> Result<()>;
-    /// Copies blobs `from` holds to the remote, which records having them.
-    fn send_blobs(&mut self, from: &Repo, blobs: &[(BlobId, u64)]) -> Result<()>;
+    /// Copies blobs `from` holds to the remote, and has them recorded as
+    /// held there.
+    fn send_blobs(&mut self, from: &Repo, blobs: &[Wanted]) -> Result<()>;
     /// Copies blobs the remote holds `into` a repository. Recording them is
     /// left to the caller.
-    fn fetch_blobs(&mut self, into: &Repo, blobs: &[(BlobId, u64)]) -> Result<()>;
+    fn fetch_blobs(&mut self, into: &Repo, blobs: &[Wanted]) -> Result<()>;
+    /// Checks that the remote still holds what it is recorded as holding,
+    /// and records what it has lost. Returns (checked, lost).
+    fn verify(&mut self, local: &Repo) -> Result<(u64, u64)>;
 }
 
 /// How to reach a remote.
@@ -65,14 +82,15 @@ pub fn connect(spec: &Spec) -> Result<Box<dyn Remote>> {
     }
 }
 
-fn present(repo: &Repo, blobs: &[(BlobId, u64)]) -> Vec<Event> {
+pub(crate) fn present(repo: RepoId, blobs: &[Wanted]) -> Vec<Event> {
     blobs
         .iter()
-        .map(|(blob, size)| Event::Blob {
-            repo: repo.id(),
-            blob: *blob,
-            size: *size,
+        .map(|w| Event::Blob {
+            repo,
+            blob: w.blob,
+            size: w.size,
             present: true,
+            at: None,
         })
         .collect()
 }
@@ -102,18 +120,27 @@ impl Remote for Repo {
         Ok(())
     }
 
-    fn send_blobs(&mut self, from: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
-        for (blob, size) in blobs {
-            self.ingest_path(blob, *size, &from.blob_path(blob))?;
-        }
-        self.store.append(present(self, blobs), &[])
+    fn send_blobs(&mut self, from: &Repo, blobs: &[Wanted]) -> Result<()> {
+        parallel(TRANSFERS, blobs, |w| {
+            self.blobs
+                .ingest_path(&w.blob, w.size, &from.blob_path(&w.blob))?;
+            from.ui.inc(w.size);
+            Ok(())
+        })?;
+        self.store.append(present(self.id(), blobs), &[])
     }
 
-    fn fetch_blobs(&mut self, into: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
-        for (blob, size) in blobs {
-            into.ingest_path(blob, *size, &self.blob_path(blob))?;
-        }
-        Ok(())
+    fn fetch_blobs(&mut self, into: &Repo, blobs: &[Wanted]) -> Result<()> {
+        parallel(TRANSFERS, blobs, |w| {
+            into.blobs
+                .ingest_path(&w.blob, w.size, &self.blob_path(&w.blob))?;
+            into.ui.inc(w.size);
+            Ok(())
+        })
+    }
+
+    fn verify(&mut self, _local: &Repo) -> Result<(u64, u64)> {
+        crate::ops::fsck(self)
     }
 }
 
@@ -122,20 +149,24 @@ impl Remote for Repo {
 pub fn sync(local: &Repo, remote: &mut dyn Remote) -> Result<()> {
     let theirs = remote.version_vector()?;
     let ours = local.store.version_vector();
-    local
-        .store
-        .events_since(&theirs, &mut |entries| remote.apply(entries))?;
+    let (mut sent, mut received) = (0, 0);
+    local.store.events_since(&theirs, &mut |entries| {
+        sent += entries.len();
+        remote.apply(entries)
+    })?;
     remote.settle()?;
     remote.events_since(&ours, &mut |entries| {
-        local.store.apply(&entries).map(|_| ())
-    })
+        received += local.store.apply(&entries)?;
+        Ok(())
+    })?;
+    local
+        .ui
+        .log(|| format!("sync: sent {sent} entries, received {received}"));
+    Ok(())
 }
 
-/// Blobs and their sizes.
-type Blobs = [(BlobId, u64)];
-
 /// Whether `path` is `prefix` or lies under it.
-fn under(path: &[u8], prefix: &[u8]) -> bool {
+pub(crate) fn under(path: &[u8], prefix: &[u8]) -> bool {
     prefix.is_empty()
         || path
             .strip_prefix(prefix)
@@ -146,35 +177,41 @@ fn under(path: &[u8], prefix: &[u8]) -> bool {
 /// `destination` lacks, each once, a chunk at a time.
 fn transferable(
     local: &Repo,
-    source: &crate::model::RepoId,
-    destination: &crate::model::RepoId,
+    source: &RepoId,
+    destination: &RepoId,
     paths: &[RelPath],
-    each: &mut dyn FnMut(&Blobs) -> Result<()>,
+    each: &mut dyn FnMut(&[Wanted]) -> Result<()>,
 ) -> Result<u64> {
     let all = [RelPath::new()];
     let paths = if paths.is_empty() { &all[..] } else { paths };
 
     let mut offered: HashSet<BlobId> = HashSet::new();
     let mut count = 0;
-    let mut pending: Vec<BlobId> = Vec::new();
-    let mut flush = |pending: &mut Vec<BlobId>| -> Result<()> {
-        let at_source = local.store.held(source, pending)?;
-        let at_destination = local.store.held(destination, pending)?;
-        let chunk: Vec<(BlobId, u64)> = pending
+    let mut pending: Vec<(BlobId, RelPath)> = Vec::new();
+    let mut flush = |pending: &mut Vec<(BlobId, RelPath)>| -> Result<()> {
+        let blobs: Vec<BlobId> = pending.iter().map(|(b, _)| *b).collect();
+        let at_source = local.store.held(source, &blobs)?;
+        let at_destination = local.store.held(destination, &blobs)?;
+        let chunk: Vec<Wanted> = pending
             .drain(..)
             .zip(at_source)
             .zip(at_destination)
-            .filter_map(|((blob, src), dst)| match (src, dst) {
-                (Some(size), None) => Some((blob, size)),
+            .filter_map(|(((blob, path), src), dst)| match (src, dst) {
+                (Some(size), None) => Some(Wanted { blob, size, path }),
                 _ => None,
             })
             .collect();
         count += chunk.len() as u64;
         if chunk.is_empty() {
-            Ok(())
-        } else {
-            each(&chunk)
+            return Ok(());
         }
+        local.ui.grow(chunk.iter().map(|w| w.size).sum());
+        for w in &chunk {
+            local
+                .ui
+                .log(|| format!("transfer {} {}", w.blob, display(&w.path)));
+        }
+        each(&chunk)
     };
 
     for prefix in paths {
@@ -187,7 +224,7 @@ fn transferable(
                 && under(&path, prefix)
                 && offered.insert(blob)
             {
-                pending.push(blob);
+                pending.push((blob, path));
                 if pending.len() >= CHUNK {
                     flush(&mut pending)?;
                 }
@@ -202,10 +239,12 @@ fn transferable(
 pub fn push(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<u64> {
     sync(local, remote)?;
     let there = remote.info()?.id;
+    local.ui.phase("sending", Unit::Bytes);
     let count = transferable(local, &local.id(), &there, paths, &mut |blobs| {
         remote.send_blobs(local, blobs)
     })?;
     remote.settle()?;
+    local.ui.done();
     sync(local, remote)?;
     Ok(count)
 }
@@ -215,10 +254,12 @@ pub fn push(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<
 pub fn pull(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<u64> {
     sync(local, remote)?;
     let there = remote.info()?.id;
+    local.ui.phase("fetching", Unit::Bytes);
     let count = transferable(local, &there, &local.id(), paths, &mut |blobs| {
         remote.fetch_blobs(local, blobs)?;
-        local.store.append(present(local, blobs), &[])
+        local.store.append(present(local.id(), blobs), &[])
     })?;
+    local.ui.done();
     sync(local, remote)?;
     materialise(local)?;
     Ok(count)
@@ -229,39 +270,46 @@ pub fn pull(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<
 /// Files the user changed are left alone. Returns how many files changed.
 pub fn materialise(repo: &Repo) -> Result<u64> {
     let me = repo.id();
-    let mut placed = Vec::new();
-    let mut removed = Vec::new();
-    let mut outdated = Vec::new();
+    let mut wanted: Vec<(RelPath, Option<BlobId>)> = Vec::new();
+    repo.ui.phase("scanning", Unit::Bytes);
     scan(repo, Mode::Status, &mut |item| {
         match (item.state, item.target) {
-            (State::Missing { available: true }, Some(blob)) => {
-                placed.push((item.path.clone(), repo.materialise(&blob, &item.path)?));
+            (State::Missing { available: true }, target) | (State::Outdated, target) => {
+                wanted.push((item.path, target));
             }
-            (State::Outdated, target) => outdated.push((item.path, target)),
             _ => {}
         }
         Ok(())
     })?;
 
-    for chunk in outdated.chunks(CHUNK) {
+    repo.ui.phase("materialising", Unit::Files);
+    repo.ui.grow(wanted.len() as u64);
+    let mut changed = 0;
+    for chunk in wanted.chunks(CHUNK) {
         let targets: Vec<BlobId> = chunk.iter().filter_map(|(_, t)| *t).collect();
         let mut held = repo.store.held(&me, &targets)?.into_iter();
+        let mut placed = Vec::new();
+        let mut removed = Vec::new();
         for (path, target) in chunk {
             match target {
                 Some(blob) if held.next().flatten().is_some() => {
                     placed.push((path.clone(), repo.materialise(blob, path)?));
+                    repo.ui.log(|| format!("materialised {}", display(path)));
                 }
                 // The new version is not here yet; the old one stays.
                 Some(_) => {}
                 None => {
                     std::fs::remove_file(repo.abs(path))?;
                     removed.push(path.clone());
+                    repo.ui.log(|| format!("removed {}", display(path)));
                 }
             }
+            repo.ui.inc(1);
         }
+        changed += (placed.len() + removed.len()) as u64;
+        repo.store.put_seen(&placed)?;
+        repo.store.forget_seen(&removed)?;
     }
-
-    repo.store.put_seen(&placed)?;
-    repo.store.forget_seen(&removed)?;
-    Ok((placed.len() + removed.len()) as u64)
+    repo.ui.done();
+    Ok(changed)
 }

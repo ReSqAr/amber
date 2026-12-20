@@ -9,10 +9,12 @@ description = "Experiment: amber's core on one database, a version-vector log an
 anyhow = "1"
 blake3 = "1"
 bytes = "1"
+chrono = { version = "0", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 futures = "0.3"
 ignore = "0"
+indicatif = "0"
 num_cpus = "1"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 postcard = { version = "1", features = ["use-std"] }

@@ -1,28 +1,41 @@
 //! A remote that is nothing but storage.
 //!
 //! Nothing runs at the other end, so the repositories using it keep its
-//! books: the log is uploaded as immutable segments, one object per run of
-//! one origin's entries, and blobs go under their id. A segment is never
-//! rewritten and two writers uploading overlapping runs only duplicate
-//! entries a reader skips anyway - no lock is needed and none is taken.
+//! books. Files are stored under their own names, so the store can be
+//! browsed, served or read by anything - an image viewer, a web server,
+//! `aws s3 cp` - without amber. Amber's own records sit beside them under
+//! `.amb/`:
 //!
 //! ```text
-//! id                              who this store is
-//! log/<origin>/<first>-<last>     entries first..=last of that origin
-//! blobs/<aa>/<bb>/<rest>          a blob
+//! 2019/05/IMG_0042.jpg                 a file, as it was named when uploaded
+//! .amb/id                              who this store is
+//! .amb/log/<origin>/<first>-<last>     entries first..=last of that origin
 //! ```
+//!
+//! The log is uploaded as immutable segments. A segment is never rewritten,
+//! and two writers uploading overlapping runs only duplicate entries a reader
+//! skips anyway - no lock is needed and none is taken.
+//!
+//! Where a blob went is recorded with the fact that the store holds it, and
+//! it is always fetched from there: renaming a file later neither moves nor
+//! re-uploads it. A name is used once. When a path gets new content, the new
+//! blob goes beside the old one with part of its id in the name
+//! (`Photo.3f2a91c0.jpg`) rather than over it.
 
 use crate::model::{BlobId, Entry, Event, Info, RepoId, VersionVector};
 use crate::objects::Objects;
-use crate::remote::Remote;
+use crate::remote::{Remote, Wanted};
 use crate::repo::Repo;
 use crate::store::CHUNK;
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+const ID: &str = ".amb/id";
+const LOG: &str = ".amb/log/";
 
 /// Blobs are recorded as held once this many have arrived, so an interrupted
 /// transfer repeats little.
-const BATCH: usize = 256;
+const BATCH: usize = 512;
 /// The most entries in one segment.
 const SEGMENT: usize = 100_000;
 
@@ -56,9 +69,76 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn blob_key(blob: &BlobId) -> String {
-    let hex = hex(&blob.0);
-    format!("blobs/{}/{}/{}", &hex[0..2], &hex[2..4], &hex[4..])
+/// The name a file gets in a store. Almost always its path. A path segment
+/// an object key cannot hold - not UTF-8, a control character, `.` or `..` -
+/// or that would be mistaken for something else - a leading `-`, a top-level
+/// `.amb` - is escaped: it gets a leading `-`, and `-` and every byte outside
+/// printable ASCII become `-` and two hex digits.
+pub fn store_name(path: &[u8]) -> String {
+    let mut name = String::with_capacity(path.len());
+    for (i, segment) in path.split(|b| *b == b'/').enumerate() {
+        if i > 0 {
+            name.push('/');
+        }
+        let plain = std::str::from_utf8(segment).ok().filter(|s| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && *s != "."
+                && *s != ".."
+                && !(i == 0 && *s == ".amb")
+                && !s.chars().any(char::is_control)
+        });
+        match plain {
+            Some(s) => name.push_str(s),
+            None => {
+                name.push('-');
+                for b in segment {
+                    if (0x20..0x7f).contains(b) && *b != b'-' {
+                        name.push(*b as char);
+                    } else {
+                        name.push_str(&format!("-{b:02x}"));
+                    }
+                }
+            }
+        }
+    }
+    name
+}
+
+/// `name` with part of the blob's id before its extensions.
+fn distinct_name(name: &str, blob: &BlobId) -> String {
+    let id = &hex(&blob.0)[..8];
+    let file = name.rfind('/').map_or(0, |i| i + 1);
+    match name[file..].char_indices().skip(1).find(|(_, c)| *c == '.') {
+        Some((dot, _)) => format!("{}.{id}{}", &name[..file + dot], &name[file + dot..]),
+        None => format!("{name}.{id}"),
+    }
+}
+
+/// `key` read as URL-encoded, if that reads differently.
+fn url_decoded(key: &str) -> Option<String> {
+    if !key.contains(['%', '+']) {
+        return None;
+    }
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| key.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (escaped, bytes[i]) {
+            (Some(byte), _) => {
+                out.push(byte);
+                i += 2;
+            }
+            (None, b'+') => out.push(b' '),
+            (None, other) => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 /// How far a run of segments reaches without a gap, starting above `have`.
@@ -74,14 +154,14 @@ fn reach(segments: &[Segment], mut have: u64) -> u64 {
 impl Bucket {
     /// Opens the store, making it one if the place is empty.
     pub fn open(mut objects: Box<dyn Objects>, name: &str) -> Result<Self> {
-        let info = match objects.get("id")? {
+        let info = match objects.get(ID)? {
             Some(bytes) => postcard::from_bytes(&bytes).context("reading the store's id")?,
             None => {
                 let info = Info {
                     id: RepoId(*uuid::Uuid::new_v4().as_bytes()),
                     name: name.to_string(),
                 };
-                objects.put("id", postcard::to_stdvec(&info)?)?;
+                objects.put(ID, postcard::to_stdvec(&info)?)?;
                 info
             }
         };
@@ -96,9 +176,9 @@ impl Bucket {
     fn segments(&mut self) -> Result<&mut BTreeMap<RepoId, Vec<Segment>>> {
         if self.segments.is_none() {
             let mut segments: BTreeMap<RepoId, Vec<Segment>> = BTreeMap::new();
-            for key in self.objects.list("log/")? {
+            for (key, _) in self.objects.list(LOG)? {
                 let parsed = (|| {
-                    let mut parts = key.strip_prefix("log/")?.split('/');
+                    let mut parts = key.strip_prefix(LOG)?.split('/');
                     let origin = RepoId(unhex(parts.next()?)?);
                     let (first, last) = parts.next()?.split_once('-')?;
                     Some((origin, first.parse().ok()?, last.parse().ok()?))
@@ -118,22 +198,39 @@ impl Bucket {
         Ok(self.segments.as_mut().expect("just listed"))
     }
 
-    /// Tells `from` that this store exists and what it now holds.
-    fn record(&self, from: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
-        let mut events = Vec::with_capacity(blobs.len() + 1);
-        if !from.store.repo_names()?.contains_key(&self.info.id) {
+    /// Picks the name each blob is uploaded under: its file's, unless that
+    /// name has been used for something else.
+    fn names(&self, from: &Repo, batch: &[Wanted]) -> Result<Vec<String>> {
+        let wished: Vec<String> = batch.iter().map(|w| store_name(&w.path)).collect();
+        let used = from.store.named(&self.info.id, &wished)?;
+        let mut taken: HashMap<String, BlobId> = HashMap::new();
+        Ok(batch
+            .iter()
+            .zip(wished)
+            .zip(used)
+            .map(|((w, name), used)| {
+                let free = used.is_none_or(|b| b == w.blob)
+                    && taken.get(&name).is_none_or(|b| *b == w.blob);
+                let name = if free {
+                    name
+                } else {
+                    distinct_name(&name, &w.blob)
+                };
+                taken.insert(name.clone(), w.blob);
+                name
+            })
+            .collect())
+    }
+
+    /// The first thing a repository records about a store is its name.
+    fn introduce(&self, to: &Repo, events: &mut Vec<Event>) -> Result<()> {
+        if !to.store.repo_names()?.contains_key(&self.info.id) {
             events.push(Event::Repo {
                 repo: self.info.id,
                 name: self.info.name.clone(),
             });
         }
-        events.extend(blobs.iter().map(|(blob, size)| Event::Blob {
-            repo: self.info.id,
-            blob: *blob,
-            size: *size,
-            present: true,
-        }));
-        from.store.append(events, &[])
+        Ok(())
     }
 }
 
@@ -195,7 +292,7 @@ impl Remote for Bucket {
                 if first != have + 1 || last - first + 1 != run.len() as u64 {
                     bail!("log of {origin} has a gap: the store holds {have}, offered {first}");
                 }
-                let key = format!("log/{}/{first:020}-{last:020}", hex(&origin.0));
+                let key = format!("{LOG}{}/{first:020}-{last:020}", hex(&origin.0));
                 self.objects.put(&key, postcard::to_stdvec(run)?)?;
                 let segment = Segment { first, last, key };
                 self.segments()?.entry(origin).or_default().push(segment);
@@ -205,29 +302,92 @@ impl Remote for Bucket {
         Ok(())
     }
 
-    fn send_blobs(&mut self, from: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
+    fn send_blobs(&mut self, from: &Repo, blobs: &[Wanted]) -> Result<()> {
         for batch in blobs.chunks(BATCH) {
+            let names = self.names(from, batch)?;
             let files: Vec<_> = batch
                 .iter()
-                .map(|(blob, _)| (blob_key(blob), from.blob_path(blob)))
+                .zip(&names)
+                .map(|(w, name)| (name.clone(), from.blob_path(&w.blob)))
                 .collect();
             self.objects.upload(&files)?;
-            self.record(from, batch)?;
+
+            let mut events = Vec::with_capacity(batch.len() + 1);
+            self.introduce(from, &mut events)?;
+            events.extend(batch.iter().zip(names).map(|(w, name)| Event::Blob {
+                repo: self.info.id,
+                blob: w.blob,
+                size: w.size,
+                present: true,
+                at: Some(name),
+            }));
+            from.store.append(events, &[])?;
+            from.ui.inc(batch.iter().map(|w| w.size).sum());
         }
         Ok(())
     }
 
-    fn fetch_blobs(&mut self, into: &Repo, blobs: &[(BlobId, u64)]) -> Result<()> {
+    fn fetch_blobs(&mut self, into: &Repo, blobs: &[Wanted]) -> Result<()> {
         for batch in blobs.chunks(BATCH) {
+            let keys: Vec<_> = batch.iter().map(|w| (w.blob, self.info.id)).collect();
             let files: Vec<_> = batch
                 .iter()
-                .map(|(blob, _)| (blob_key(blob), into.staging_path()))
-                .collect();
+                .zip(into.store.get_blobs(&keys)?)
+                .map(|(w, state)| {
+                    let name = state.and_then(|s| s.at).with_context(|| {
+                        format!("the store does not record where it keeps blob {}", w.blob)
+                    })?;
+                    Ok((name, into.blobs.staging_path()))
+                })
+                .collect::<Result<_>>()?;
             self.objects.download(&files)?;
-            for ((blob, _), (_, staged)) in batch.iter().zip(&files) {
-                into.adopt(blob, staged)?;
-            }
+            crate::repo::parallel(
+                num_cpus::get(),
+                &batch.iter().zip(&files).collect::<Vec<_>>(),
+                |(w, (_, staged))| {
+                    into.blobs.adopt(&w.blob, staged)?;
+                    into.ui.inc(w.size);
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
+    }
+
+    /// Compares what is recorded with what is listed: every blob has to be
+    /// there under its name, at its size. Content is not read back.
+    fn verify(&mut self, local: &Repo) -> Result<(u64, u64)> {
+        let mut listed: HashMap<String, u64> = HashMap::new();
+        for (key, size) in self.objects.list("")? {
+            // Some S3-compatible servers list keys URL-encoded whether asked
+            // to or not. A name is looked for under both readings.
+            if let Some(decoded) = url_decoded(&key) {
+                listed.insert(decoded, size);
+            }
+            listed.insert(key, size);
+        }
+        let recorded = local.store.blobs_of(&self.info.id)?;
+        let lost: Vec<Event> = recorded
+            .iter()
+            .filter(|(_, state)| {
+                let found = state.at.as_ref().and_then(|name| listed.get(name));
+                found != Some(&state.size)
+            })
+            .map(|(blob, state)| {
+                local
+                    .ui
+                    .log(|| format!("blob {blob} is lost from the store"));
+                Event::Blob {
+                    repo: self.info.id,
+                    blob: *blob,
+                    size: state.size,
+                    present: false,
+                    at: state.at.clone(),
+                }
+            })
+            .collect();
+        let count = lost.len() as u64;
+        local.store.append(lost, &[])?;
+        Ok((recorded.len() as u64, count))
     }
 }

@@ -5,8 +5,10 @@ whether a simpler design holds up at the size amber is used at (around
 300,000 photos). Nothing under `src/` is touched and the two do not share a
 repository format.
 
-It covers `init`, `add`, `status`, `missing`, `rm`, `sync`, `push`, `pull`,
-`remote` and `serve`. About 2,800 lines, against roughly 20,000.
+It covers `init`, `add`, `status`, `missing`, `orphaned`, `remove`, `move`,
+`fsck`, `sync`, `push`, `pull`, `remote`, `config set-name` and `serve`, with
+a progress bar and a log file per run. About 3,600 lines, against roughly
+20,000.
 
 ## What is different
 
@@ -35,10 +37,20 @@ send blobs, fetch blobs. It has three implementations:
 | `wire::Client` | a repository behind a pipe: `ssh host amber-next serve /path`. Replaces gRPC, the forwarded port, the auth key and the embedded SSH client |
 | `Bucket` | plain storage - a directory or an S3 bucket. Replaces rclone and the parquet files |
 
-**A store is just objects.** Because log entries are immutable and named,
-a bucket holds the log as immutable segments (`log/<origin>/<first>-<last>`)
-and blobs under their id. Nothing is ever rewritten, so concurrent writers
-need no lock.
+**A store is just your files.** A bucket holds every file under its own
+name, so it can be browsed, served to an image viewer or read with any S3
+tool, without amber. Amber's records sit beside them under `.amb/`: the log
+as immutable segments (`.amb/log/<origin>/<first>-<last>`), which is all a
+second repository needs to join. Nothing is ever rewritten, so concurrent
+writers need no lock. As today, a blob is fetched from where it was uploaded
+(a rename moves nothing), a name is never overwritten (new content for a path
+goes beside the old as `Photo.3f2a91c0.jpg`), and names an object key cannot
+hold are escaped. Unlike today, non-ASCII names are kept as they are.
+
+**Transfers run in parallel.** Eight blobs at a time between repositories -
+over SSH on eight connections that only touch the blob store, beside the one
+that owns the database - and sixteen requests at a time against S3, with
+multipart upload for large files.
 
 **Threads and batches instead of async streams.** A scan is four stages -
 walk, classify, hash, collect - joined by bounded channels that carry batches
@@ -60,25 +72,28 @@ blob store?".
 
 | step | amber | amber-next |
 |---|---|---|
-| `add`, everything new | 47.0 s, 576 MB | 12.6 s, 153 MB |
-| `status`, nothing changed | 4.7-5.2 s, 215 MB | 2.2 s, 103 MB |
+| `add`, everything new | 47.0 s, 576 MB | 12.0 s, 152 MB |
+| `status`, nothing changed | 4.7-5.2 s, 215 MB | 1.7-2.9 s, 105 MB |
 | `add`, nothing to do | 5.1 s | 1.7 s |
-| `push` to a local repository | 107.7 s, 647 MB (rclone copies) | 16.5 s, 241 MB (hard links) |
-| `push` over the pipe protocol (copies and verifies) | - | 22.9 s, 207 MB |
-| `push` to a directory store (copies) | - | 21.7 s, 287 MB |
-| `push` again, nothing to send | 8.6 s | 4.0 s |
-| materialise 300k files in the receiver | 21.1 s | 8.4 s |
-| `status` in the receiver | 16.3 s | 2.2 s |
-| `sync`, nothing to exchange | 5.6 s | 2.3 s |
-| database size | 376 MB | 89 MB |
+| `push` to a local repository | 107.7 s, 647 MB (rclone copies) | 10.8 s, 244 MB (hard links) |
+| `push` over the pipe protocol (copies and verifies) | - | 19.9 s, 211 MB |
+| `push` to a directory store (copies) | - | 17.4 s, 354 MB |
+| `push` again, nothing to send | 8.6 s | 3.9 s |
+| materialise 300k files in the receiver | 21.1 s | 9.3 s |
+| `status` in the receiver | 16.3 s | 1.9 s |
+| `sync`, nothing to exchange | 5.6 s | 1.9 s |
+| `fsck` (reads every blob) | not measured | 3.6 s |
+| database size | 376 MB | 90 MB |
 
 Hashing itself is the same code in both (40 x 64 MB: 0.3 s either way), so
 with 400 GB of photos the first `add` is bound by the disk in both; the
 difference above is everything around the hashing.
 
-The S3 backend was run against `rclone serve s3` on localhost: push, pull
-from a second repository, byte-identical trees, including a 64 MB multipart
-upload. It has not been run against a real provider.
+The S3 backend was run against `rclone serve s3` on localhost: 20,000 files
+and two 64 MB multipart uploads pushed in 5.6 s, checked, and pulled into a
+second repository in 4.7 s with byte-identical trees. It has not been run
+against a real provider, and the pipe protocol has not been run over a real
+SSH connection - only over a local command.
 
 ## A convergence bug this design avoids
 
@@ -94,15 +109,16 @@ removal's stamp
 
 ## What is not here
 
-- `mv`, `fsck`, `orphaned`, `config`, and Windows.
-- Progress bars and the log file. Output is a summary line.
-- Parallel bulk transfer over SSH. The pipe is one stream; for 400 GB over a
-  fast link it would want several.
-- Browsable names in a store. Blobs are stored by id, which is what makes the
-  store lock-free and rename-free, but you cannot look at the bucket and see
-  your photos. Amber's current store keeps names; that is a real trade.
-- Compaction of a store's log segments, and compression of them
-  (about 100 bytes per event today).
-- Migration from an existing repository.
-- Hardening: one process per repository at a time is enforced by the
-  database lock and nothing friendlier.
+- Migration from an existing repository or an existing rclone store.
+- Windows, by decision.
+- A real-world run: actual SSH, an actual S3 provider, 400 GB.
+- `--transfers` and friends: the degree of parallelism is a constant.
+- Resuming inside a large file. An interrupted transfer repeats the blobs
+  that were in flight, not the ones that arrived.
+- Protection against two repositories uploading different content under the
+  same new name at the same moment. The loser's blob fails verification when
+  fetched, and `fsck` of a store compares names and sizes, not content.
+- Names that differ only in case, for stores on case-insensitive filesystems.
+- Compaction and compression of a store's log segments (about 100 bytes per
+  event today).
+- The progress display is one bar per phase - no per-file lines.

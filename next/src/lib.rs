@@ -5,8 +5,10 @@
 pub mod bucket;
 pub mod model;
 pub mod objects;
+pub mod ops;
 pub mod remote;
 pub mod repo;
 pub mod scan;
 pub mod store;
+pub mod ui;
 pub mod wire;

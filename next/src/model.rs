@@ -61,12 +61,13 @@ pub enum Event {
     },
     /// `path` is now `blob`, or gone.
     File { path: RelPath, blob: Option<BlobId> },
-    /// Whether `repo` holds `blob`.
+    /// Whether `repo` holds `blob` - and, for a store, under which name.
     Blob {
         repo: RepoId,
         blob: BlobId,
         size: u64,
         present: bool,
+        at: Option<String>,
     },
     /// What `repo` is called.
     Repo { repo: RepoId, name: String },
@@ -108,6 +109,9 @@ pub struct BlobState {
     pub stamp: Stamp,
     pub size: u64,
     pub present: bool,
+    /// Where a store keeps the blob: the name its file had when it was
+    /// uploaded. A repository keeps blobs by id and records nothing here.
+    pub at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

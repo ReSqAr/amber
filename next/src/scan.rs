@@ -272,6 +272,7 @@ fn classify(
                     hashed: false,
                 }),
                 _ => {
+                    repo.ui.grow(found.size);
                     let job = Job {
                         found,
                         tracked,
@@ -314,8 +315,10 @@ fn work(repo: &Repo, mode: Mode, rx: Receiver<Job>, done: Sender<Vec<Done>>) -> 
 
         let added = mode == Mode::Add && matches!(state, State::New | State::Unstored);
         if added {
-            repo.store_file(&abs, &disk)?;
+            repo.blobs.store_file(&abs, &disk)?;
+            repo.ui.log(|| format!("added {} as {disk}", abs.display()));
         }
+        repo.ui.inc(found.size);
 
         let finished = Done {
             item: Item {
@@ -378,6 +381,7 @@ fn collect(
                             blob,
                             size: item.size,
                             present: true,
+                            at: None,
                         },
                     });
                 }

@@ -1,8 +1,9 @@
 //! A repository on disk: the tracked tree, and under `.amb` the database, the
-//! blob store and a staging area.
+//! blob store, a staging area and the logs.
 
 use crate::model::{BlobId, Event, Info, RelPath, RepoId, Seen};
 use crate::store::Store;
+use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -14,15 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const DIR: &str = ".amb";
 const BUFFER: usize = 1024 * 1024;
-
-pub struct Repo {
-    root: PathBuf,
-    pub store: Store,
-    /// Cleared the first time the filesystem refuses a reflink, so that it is
-    /// asked once rather than once per file.
-    reflinks: AtomicBool,
-    staged: AtomicU64,
-}
 
 pub fn rel_path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
@@ -62,14 +54,205 @@ fn set_readonly(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Runs `work` on every item, on up to `threads` threads, stopping at the
+/// first failure.
+pub fn parallel<T: Sync>(
+    threads: usize,
+    items: &[T],
+    work: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads.clamp(1, items.len().max(1)))
+            .map(|_| {
+                s.spawn(|| {
+                    while !failed.load(Ordering::Relaxed) {
+                        let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        if let Err(e) = work(item) {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let mut result = Ok(());
+        for handle in handles {
+            let joined = handle.join().expect("worker panicked");
+            if result.is_ok() {
+                result = joined;
+            }
+        }
+        result
+    })
+}
+
+/// The blob store of a repository: files named by the hash of their content.
+/// Needs no database, so several processes may work on it at once.
+pub struct Blobs {
+    dir: PathBuf,
+    /// Cleared the first time the filesystem refuses a reflink, so that it is
+    /// asked once rather than once per file.
+    reflinks: AtomicBool,
+    staged: AtomicU64,
+}
+
+impl Blobs {
+    /// The blob store of the repository at `root`.
+    pub fn open(root: &Path) -> Result<Self> {
+        let dir = root.join(DIR);
+        if !dir.is_dir() {
+            bail!("the repository is not initialised");
+        }
+        fs::create_dir_all(dir.join("blobs"))?;
+        fs::create_dir_all(dir.join("staging"))?;
+        Ok(Self {
+            dir,
+            reflinks: AtomicBool::new(true),
+            staged: AtomicU64::new(0),
+        })
+    }
+
+    pub fn path(&self, blob: &BlobId) -> PathBuf {
+        let hex = blob.to_string();
+        self.dir
+            .join("blobs")
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(&hex[4..])
+    }
+
+    /// A name nothing else is using, for a file on its way in.
+    pub fn staging_path(&self) -> PathBuf {
+        let n = self.staged.fetch_add(1, Ordering::Relaxed);
+        self.dir
+            .join("staging")
+            .join(format!("{}.{n}", std::process::id()))
+    }
+
+    /// Makes `to` share `from`'s content without copying it. Fails with
+    /// `AlreadyExists` if `to` is taken.
+    fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.reflinks.load(Ordering::Relaxed) {
+            match reflink_copy::reflink(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+                Err(_) => self.reflinks.store(false, Ordering::Relaxed),
+            }
+        }
+        fs::hard_link(from, to)
+    }
+
+    /// Moves a verified, staged file into place.
+    fn accept(&self, blob: &BlobId, staged: &Path) -> Result<()> {
+        set_readonly(staged)?;
+        let path = self.path(blob);
+        fs::create_dir_all(path.parent().expect("blob has a parent"))?;
+        Ok(fs::rename(staged, &path)?)
+    }
+
+    /// Takes the content of a file in the tree into the store. Two files with
+    /// the same content may arrive at once; whichever links first wins and
+    /// the other finds the blob already there.
+    pub fn store_file(&self, path: &Path, blob: &BlobId) -> Result<()> {
+        set_readonly(path)?;
+        let blob_path = self.path(blob);
+        if blob_path.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(blob_path.parent().expect("blob has a parent"))?;
+        match self.link(path, &blob_path) {
+            Ok(()) => Ok(set_readonly(&blob_path)?),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("storing {}", path.display())),
+        }
+    }
+
+    /// Takes a blob in from a stream, keeping it only if it is what it is
+    /// said to be.
+    pub fn ingest(&self, blob: &BlobId, size: u64, src: &mut dyn Read) -> Result<()> {
+        let staged = self.staging_path();
+        let result = (|| {
+            let mut file = File::create(&staged)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = vec![0u8; BUFFER.min(size.max(1) as usize)];
+            let mut left = size;
+            while left > 0 {
+                let want = buffer.len().min(left as usize);
+                src.read_exact(&mut buffer[..want])?;
+                hasher.update(&buffer[..want]);
+                file.write_all(&buffer[..want])?;
+                left -= want as u64;
+            }
+            drop(file);
+            let actual = BlobId(*hasher.finalize().as_bytes());
+            if actual != *blob {
+                bail!("blob {blob} failed to be verified: received {actual}");
+            }
+            self.accept(blob, &staged)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staged);
+        }
+        result
+    }
+
+    /// Takes in a blob that was downloaded to `staged`, keeping it only if it
+    /// is what it is said to be.
+    pub fn adopt(&self, blob: &BlobId, staged: &Path) -> Result<()> {
+        let (actual, _) = hash_file(staged)?;
+        if actual != *blob {
+            let _ = fs::remove_file(staged);
+            bail!("blob {blob} failed to be verified: received {actual}");
+        }
+        self.accept(blob, staged)
+    }
+
+    /// Takes a blob in from another repository on this machine: shared if the
+    /// filesystem allows, copied and verified if not.
+    pub fn ingest_path(&self, blob: &BlobId, size: u64, src: &Path) -> Result<()> {
+        let blob_path = self.path(blob);
+        if blob_path.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(blob_path.parent().expect("blob has a parent"))?;
+        match self.link(src, &blob_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => self.ingest(blob, size, &mut File::open(src)?),
+        }
+    }
+
+    /// Takes a blob that turned out not to be what its name says out of the
+    /// store, without destroying what may be the only copy of something.
+    pub fn quarantine(&self, blob: &BlobId) -> Result<()> {
+        let dir = self.dir.join("quarantine");
+        fs::create_dir_all(&dir)?;
+        match fs::rename(self.path(blob), dir.join(blob.to_string())) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub struct Repo {
+    root: PathBuf,
+    pub store: Store,
+    pub blobs: Blobs,
+    pub ui: Ui,
+}
+
 impl Repo {
     pub fn init(root: &Path, name: &str) -> Result<Self> {
         let dir = root.join(DIR);
         if dir.exists() {
             bail!("the repository is already initialised");
         }
-        fs::create_dir_all(dir.join("blobs"))?;
-        fs::create_dir_all(dir.join("staging"))?;
+        fs::create_dir_all(&dir)?;
         let id = RepoId(*uuid::Uuid::new_v4().as_bytes());
         let store = Store::create(&dir.join("db"), id)?;
         store.append(
@@ -79,7 +262,7 @@ impl Repo {
             }],
             &[],
         )?;
-        Ok(Self::with(root, store))
+        Self::with(root, store)
     }
 
     pub fn open(root: &Path) -> Result<Self> {
@@ -87,34 +270,36 @@ impl Repo {
         if !dir.is_dir() {
             bail!("the repository is not initialised");
         }
-        let store = Store::open(&dir.join("db"))?;
-        fs::create_dir_all(dir.join("staging"))?;
-        Ok(Self::with(root, store))
+        Self::with(root, Store::open(&dir.join("db"))?)
     }
 
-    /// Opens the repository `dir` is in.
-    pub fn find(dir: &Path) -> Result<Self> {
+    /// The root of the repository `dir` is in.
+    pub fn find_root(dir: &Path) -> Result<PathBuf> {
         let mut at = Some(dir);
         while let Some(candidate) = at {
             if candidate.join(DIR).is_dir() {
-                return Self::open(candidate);
+                return Ok(candidate.to_path_buf());
             }
             at = candidate.parent();
         }
         bail!("the repository is not initialised");
     }
 
-    fn with(root: &Path, store: Store) -> Self {
-        Self {
+    fn with(root: &Path, store: Store) -> Result<Self> {
+        Ok(Self {
             root: root.to_path_buf(),
             store,
-            reflinks: AtomicBool::new(true),
-            staged: AtomicU64::new(0),
-        }
+            blobs: Blobs::open(root)?,
+            ui: Ui::silent(),
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn log_dir(root: &Path) -> PathBuf {
+        root.join(DIR).join("logs")
     }
 
     pub fn id(&self) -> RepoId {
@@ -152,51 +337,7 @@ impl Repo {
     }
 
     pub fn blob_path(&self, blob: &BlobId) -> PathBuf {
-        let hex = blob.to_string();
-        self.root
-            .join(DIR)
-            .join("blobs")
-            .join(&hex[0..2])
-            .join(&hex[2..4])
-            .join(&hex[4..])
-    }
-
-    pub fn staging_path(&self) -> PathBuf {
-        let n = self.staged.fetch_add(1, Ordering::Relaxed);
-        self.root
-            .join(DIR)
-            .join("staging")
-            .join(format!("{}.{n}", std::process::id()))
-    }
-
-    /// Makes `to` share `from`'s content without copying it. Fails with
-    /// `AlreadyExists` if `to` is taken.
-    fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if self.reflinks.load(Ordering::Relaxed) {
-            match reflink_copy::reflink(from, to) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-                Err(_) => self.reflinks.store(false, Ordering::Relaxed),
-            }
-        }
-        fs::hard_link(from, to)
-    }
-
-    /// Takes the content of a file in the tree into the blob store. Two files
-    /// with the same content may arrive at once; whichever links first wins
-    /// and the other finds the blob already there.
-    pub fn store_file(&self, path: &Path, blob: &BlobId) -> Result<()> {
-        set_readonly(path)?;
-        let blob_path = self.blob_path(blob);
-        if blob_path.exists() {
-            return Ok(());
-        }
-        fs::create_dir_all(blob_path.parent().expect("blob has a parent"))?;
-        match self.link(path, &blob_path) {
-            Ok(()) => Ok(set_readonly(&blob_path)?),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("storing {}", path.display())),
-        }
+        self.blobs.path(blob)
     }
 
     /// Puts a blob at `path` in the tree, replacing whatever is there in one
@@ -206,8 +347,9 @@ impl Repo {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let staged = self.staging_path();
-        self.link(&self.blob_path(blob), &staged)
+        let staged = self.blobs.staging_path();
+        self.blobs
+            .link(&self.blobs.path(blob), &staged)
             .with_context(|| format!("materialising {}", display(path)))?;
         fs::rename(&staged, &target)?;
         let (size, mtime_ns) = stat(&fs::symlink_metadata(&target)?);
@@ -216,67 +358,5 @@ impl Repo {
             size,
             blob: *blob,
         })
-    }
-
-    /// Takes a blob in from a stream, keeping it only if it is what it is
-    /// said to be.
-    pub fn ingest(&self, blob: &BlobId, size: u64, src: &mut dyn Read) -> Result<()> {
-        let staged = self.staging_path();
-        let result = (|| {
-            let mut file = File::create(&staged)?;
-            let mut hasher = blake3::Hasher::new();
-            let mut buffer = vec![0u8; BUFFER.min(size.max(1) as usize)];
-            let mut left = size;
-            while left > 0 {
-                let want = buffer.len().min(left as usize);
-                src.read_exact(&mut buffer[..want])?;
-                hasher.update(&buffer[..want]);
-                file.write_all(&buffer[..want])?;
-                left -= want as u64;
-            }
-            drop(file);
-            let actual = BlobId(*hasher.finalize().as_bytes());
-            if actual != *blob {
-                bail!("blob {blob} failed to be verified: received {actual}");
-            }
-            set_readonly(&staged)?;
-            let blob_path = self.blob_path(blob);
-            fs::create_dir_all(blob_path.parent().expect("blob has a parent"))?;
-            fs::rename(&staged, &blob_path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&staged);
-        }
-        result
-    }
-
-    /// Takes in a blob that was downloaded to `staged`, keeping it only if it
-    /// is what it is said to be.
-    pub fn adopt(&self, blob: &BlobId, staged: &Path) -> Result<()> {
-        let (actual, _) = hash_file(staged)?;
-        if actual != *blob {
-            let _ = fs::remove_file(staged);
-            bail!("blob {blob} failed to be verified: received {actual}");
-        }
-        set_readonly(staged)?;
-        let blob_path = self.blob_path(blob);
-        fs::create_dir_all(blob_path.parent().expect("blob has a parent"))?;
-        Ok(fs::rename(staged, &blob_path)?)
-    }
-
-    /// Takes a blob in from another repository on this machine: shared if the
-    /// filesystem allows, copied and verified if not.
-    pub fn ingest_path(&self, blob: &BlobId, size: u64, src: &Path) -> Result<()> {
-        let blob_path = self.blob_path(blob);
-        if blob_path.exists() {
-            return Ok(());
-        }
-        fs::create_dir_all(blob_path.parent().expect("blob has a parent"))?;
-        match self.link(src, &blob_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(_) => self.ingest(blob, size, &mut File::open(src)?),
-        }
     }
 }

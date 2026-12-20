@@ -1,6 +1,8 @@
 //! A place that keeps named objects and does nothing else: a directory, or a
 //! bucket in anything that speaks the S3 protocol.
 
+use crate::remote::TRANSFERS;
+use crate::repo::parallel;
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
@@ -8,11 +10,12 @@ use object_store::path::Path as Key;
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub trait Objects {
-    /// The keys starting with `prefix`.
-    fn list(&mut self, prefix: &str) -> Result<Vec<String>>;
+    /// The keys under `prefix`, and the size of each object.
+    fn list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>>;
     fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>>;
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()>;
     /// Stores each file under its key - several at once where that helps.
@@ -25,34 +28,36 @@ pub trait Objects {
 
 pub struct Dir {
     root: PathBuf,
-    staged: u64,
+    staged: AtomicU64,
 }
+
+const INCOMING: &str = ".incoming.";
 
 impl Dir {
     pub fn new(root: &Path) -> Result<Self> {
         fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
         Ok(Self {
             root: root.to_path_buf(),
-            staged: 0,
+            staged: AtomicU64::new(0),
         })
     }
 
     /// Writes through a temporary name, so an object is there whole or not
     /// at all.
-    fn place(&mut self, key: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+    fn place(&self, key: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
         let target = self.root.join(key);
         fs::create_dir_all(target.parent().expect("key has a parent"))?;
-        self.staged += 1;
+        let n = self.staged.fetch_add(1, Ordering::Relaxed);
         let staged = self
             .root
-            .join(format!(".incoming.{}.{}", std::process::id(), self.staged));
+            .join(format!("{INCOMING}{}.{n}", std::process::id()));
         write(&staged)?;
         Ok(fs::rename(&staged, &target)?)
     }
 }
 
 impl Objects for Dir {
-    fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+    fn list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>> {
         let mut keys = Vec::new();
         let mut dirs = vec![self.root.join(prefix)];
         while let Some(dir) = dirs.pop() {
@@ -65,8 +70,11 @@ impl Objects for Dir {
                 let entry = entry?;
                 if entry.file_type()?.is_dir() {
                     dirs.push(entry.path());
-                } else if let Ok(rel) = entry.path().strip_prefix(&self.root) {
-                    keys.push(rel.to_string_lossy().into_owned());
+                } else if let Ok(rel) = entry.path().strip_prefix(&self.root)
+                    && let Some(key) = rel.to_str()
+                    && !key.starts_with(INCOMING)
+                {
+                    keys.push((key.to_string(), entry.metadata()?.len()));
                 }
             }
         }
@@ -86,24 +94,24 @@ impl Objects for Dir {
     }
 
     fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
-        for (key, path) in files {
-            self.place(key, |staged| fs::copy(path, staged).map(|_| ()))?;
-        }
-        Ok(())
+        parallel(TRANSFERS, files, |(key, path)| {
+            self.place(key, |staged| fs::copy(path, staged).map(|_| ()))
+        })
     }
 
     fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
-        for (key, path) in files {
+        parallel(TRANSFERS, files, |(key, path)| {
             fs::copy(self.root.join(key), path).with_context(|| format!("fetching {key}"))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 // ---- a bucket -------------------------------------------------------------
 
-/// How many objects are in flight at once.
-const TRANSFERS: usize = 16;
+/// How many requests are in flight at once. More than for files on a disk:
+/// most of a small upload is waiting for the answer.
+const REQUESTS: usize = 2 * TRANSFERS;
 /// Files up to this size go up in one request; larger ones in parts of it.
 const PART: usize = 8 * 1024 * 1024;
 
@@ -181,15 +189,18 @@ async fn download_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
 }
 
 impl Objects for S3 {
-    fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+    fn list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>> {
         let full = format!("{}{prefix}", self.prefix);
-        let at = Key::parse(full.trim_end_matches('/'))?;
+        let at = match full.trim_end_matches('/') {
+            "" => None,
+            p => Some(Key::parse(p)?),
+        };
         let strip = self.prefix.len();
         self.runtime.block_on(async {
-            let metas: Vec<_> = self.store.list(Some(&at)).try_collect().await?;
+            let metas: Vec<_> = self.store.list(at.as_ref()).try_collect().await?;
             Ok(metas
                 .into_iter()
-                .map(|m| m.location.as_ref()[strip..].to_string())
+                .map(|m| (m.location.as_ref()[strip..].to_string(), m.size))
                 .collect())
         })
     }
@@ -226,7 +237,7 @@ impl Objects for S3 {
                         .await
                         .with_context(|| format!("uploading {}", path.display()))
                 })
-                .buffer_unordered(TRANSFERS)
+                .buffer_unordered(REQUESTS)
                 .try_collect::<()>(),
         )
     }
@@ -244,7 +255,7 @@ impl Objects for S3 {
                         .await
                         .with_context(|| format!("fetching {name}"))
                 })
-                .buffer_unordered(TRANSFERS)
+                .buffer_unordered(REQUESTS)
                 .try_collect::<()>(),
         )
     }
