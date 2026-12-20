@@ -1,6 +1,6 @@
 use amber_next::bucket::store_name;
 use amber_next::model::{Entry, Event, RelPath};
-use amber_next::ops;
+use amber_next::ops::{self, Selector};
 use amber_next::remote::{self, Remote, Spec};
 use amber_next::repo::Repo;
 use amber_next::scan::{Mode, State, scan};
@@ -65,8 +65,15 @@ fn files(repo: &Repo) -> BTreeMap<RelPath, String> {
         .collect()
 }
 
+fn select(path: &str) -> Selector {
+    Selector {
+        path: path.as_bytes().to_vec(),
+        dir: false,
+    }
+}
+
 fn rm(repo: &Repo, path: &str) {
-    ops::rm(repo, &[path.as_bytes().to_vec()], true).unwrap();
+    assert!(!ops::rm(repo, &[select(path)], true).unwrap().failed);
 }
 
 fn serve_command(dir: &TempDir) -> Spec {
@@ -193,7 +200,7 @@ fn push_and_pull_with_a_repository_on_this_machine() {
 
 #[test]
 fn push_and_pull_over_a_pipe() {
-    push_pull_roundtrip(|dir| remote::connect(&serve_command(dir)).unwrap());
+    push_pull_roundtrip(|dir| remote::connect(&serve_command(dir), "store").unwrap());
 }
 
 #[test]
@@ -214,7 +221,7 @@ fn a_blob_that_is_not_what_it_claims_is_refused() {
     fs::set_permissions(&blob_path, permissions).unwrap();
     fs::write(&blob_path, "eno").unwrap();
 
-    let mut remote = remote::connect(&serve_command(&b_dir)).unwrap();
+    let mut remote = remote::connect(&serve_command(&b_dir), "store").unwrap();
     let error = remote::push(&a, remote.as_mut(), &[]).unwrap_err();
     assert!(
         format!("{error:#}").contains("failed to be verified"),
@@ -381,7 +388,7 @@ fn two_repositories_meet_through_a_store() {
     write(a_dir.path(), "dir/two.txt", "two");
     add(&a);
 
-    let mut store = remote::connect(&spec).unwrap();
+    let mut store = remote::connect(&spec, "store").unwrap();
     assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 2);
     assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 0);
     drop(store);
@@ -395,7 +402,7 @@ fn two_repositories_meet_through_a_store() {
     );
 
     // A fresh connection reads everything back from the objects alone.
-    let mut store = remote::connect(&spec).unwrap();
+    let mut store = remote::connect(&spec, "store").unwrap();
     assert_eq!(remote::pull(&c, store.as_mut(), &[]).unwrap(), 2);
     assert_eq!(tree(&a), tree(&c));
 
@@ -406,7 +413,7 @@ fn two_repositories_meet_through_a_store() {
     remote::push(&c, store.as_mut(), &[]).unwrap();
     drop(store);
 
-    let mut store = remote::connect(&spec).unwrap();
+    let mut store = remote::connect(&spec, "store").unwrap();
     assert_eq!(remote::pull(&a, store.as_mut(), &[]).unwrap(), 1);
     assert_eq!(tree(&a), tree(&c));
     assert!(!a_dir.path().join("one.txt").exists());
@@ -424,7 +431,7 @@ fn a_store_never_overwrites_and_never_moves_what_it_holds() {
     let store_dir = TempDir::new().unwrap();
     let stored = store_dir.path().join("store");
     let spec = Spec::Dir(stored.display().to_string());
-    let mut store = remote::connect(&spec).unwrap();
+    let mut store = remote::connect(&spec, "store").unwrap();
 
     write(a_dir.path(), "photo.tar.gz", "first");
     write(a_dir.path(), "keep.txt", "keep");
@@ -437,7 +444,7 @@ fn a_store_never_overwrites_and_never_moves_what_it_holds() {
     write(a_dir.path(), "photo.tar.gz", "second");
     add(&a);
     // And a file is renamed: nothing is uploaded for it.
-    ops::mv(&a, b"keep.txt", b"kept/renamed.txt").unwrap();
+    ops::mv(&a, &select("keep.txt"), &select("kept/renamed.txt")).unwrap();
     assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 1);
 
     assert_eq!(
@@ -469,13 +476,16 @@ fn a_store_never_overwrites_and_never_moves_what_it_holds() {
 fn names_a_store_cannot_hold_are_escaped() {
     assert_eq!(
         store_name("2019/Grüße 05.jpg".as_bytes()),
-        "2019/Grüße 05.jpg"
+        "2019/-Gr-c3-bc-c3-9fe 05.jpg"
     );
     assert_eq!(store_name(b"-rf/x"), "--2drf/x");
     assert_eq!(store_name(b"caf\xe9.txt"), "-caf-e9.txt");
     assert_eq!(store_name(b".amb/id"), "-.amb/id");
     assert_eq!(store_name(b"a/.amb/id"), "a/.amb/id");
     assert_eq!(store_name(b"tab\there"), "-tab-09here");
+    assert_eq!(store_name(b"_DSC1234 (1).JPG"), "_DSC1234 (1).JPG");
+    assert_eq!(store_name(b"ends with dot."), "-ends with dot-2e");
+    assert_eq!(store_name(b".."), "-.-2e");
 }
 
 #[test]
@@ -483,12 +493,12 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
     let (a_dir, a) = init("a");
     let store_dir = TempDir::new().unwrap();
     let stored = store_dir.path().join("store");
-    let mut store = remote::connect(&Spec::Dir(stored.display().to_string())).unwrap();
+    let mut store = remote::connect(&Spec::Dir(stored.display().to_string()), "store").unwrap();
     write(a_dir.path(), "one.txt", "one");
     write(a_dir.path(), "two.txt", "two");
     add(&a);
     remote::push(&a, store.as_mut(), &[]).unwrap();
-    assert_eq!(ops::fsck(&a).unwrap(), (2, 0));
+    assert_eq!(ops::fsck(&a).unwrap(), (2, vec![]));
     assert_eq!(store.verify(&a).unwrap(), (2, 0));
 
     // One blob rots in the repository, one object disappears from the store.
@@ -501,8 +511,10 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
     fs::write(&blob_path, "eno").unwrap();
     fs::remove_file(stored.join("two.txt")).unwrap();
 
-    assert_eq!(ops::fsck(&a).unwrap(), (2, 1));
-    assert_eq!(ops::fsck(&a).unwrap(), (1, 0));
+    let (checked, lost) = ops::fsck(&a).unwrap();
+    assert_eq!((checked, lost.len()), (2, 1));
+    assert!(lost[0].starts_with("blob corrupted "), "{lost:?}");
+    assert_eq!(ops::fsck(&a).unwrap(), (1, vec![]));
     assert_eq!(store.verify(&a).unwrap(), (2, 1));
 
     // Each side can make the other whole again.
@@ -526,24 +538,36 @@ fn moving_and_removing_files() {
     add(&a);
 
     // A directory moves with everything under it - and only that.
-    assert_eq!(ops::mv(&a, b"album", b"2019/album").unwrap(), 2);
+    let moved = ops::mv(&a, &select("album"), &select("2019/album")).unwrap();
+    assert_eq!(moved.lines, ["moved 2 files (2 materialised)"]);
     assert!(dir.path().join("2019/album/one.txt").exists());
     assert!(dir.path().join("album-2/three.txt").exists());
     let states = status(&a);
     assert_eq!(states.len(), 3);
     assert!(states.values().all(|s| *s == State::Ok), "{states:?}");
-    assert!(ops::mv(&a, b"album-2/three.txt", b"2019/album/one.txt").is_err());
-    assert!(ops::mv(&a, b"nowhere", b"somewhere").is_err());
+    assert!(
+        ops::mv(
+            &a,
+            &select("album-2/three.txt"),
+            &select("2019/album/one.txt")
+        )
+        .is_err()
+    );
+    assert!(
+        ops::mv(&a, &select("nowhere"), &select("somewhere"))
+            .unwrap()
+            .failed
+    );
 
     // Removed without --hard, a file stays on disk as the user's own.
     assert!(ops::orphaned(&a).unwrap().is_empty());
-    ops::rm(&a, &[b"album-2".to_vec()], false).unwrap();
+    ops::rm(&a, &[select("album-2")], false).unwrap();
     assert_eq!(status(&a)["album-2/three.txt"], State::New);
     assert_eq!(ops::orphaned(&a).unwrap().len(), 1);
     remote::materialise(&a).unwrap();
     assert!(dir.path().join("album-2/three.txt").exists());
 
-    ops::rm(&a, &[b"2019".to_vec()], true).unwrap();
+    ops::rm(&a, &[select("2019")], true).unwrap();
     assert!(!dir.path().join("2019/album/one.txt").exists());
     assert!(files(&a).is_empty());
 }

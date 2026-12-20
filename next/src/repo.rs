@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -109,7 +109,6 @@ impl Blobs {
             bail!("the repository is not initialised");
         }
         fs::create_dir_all(dir.join("blobs"))?;
-        fs::create_dir_all(dir.join("staging"))?;
         Ok(Self {
             dir,
             reflinks: AtomicBool::new(true),
@@ -127,11 +126,38 @@ impl Blobs {
     }
 
     /// A name nothing else is using, for a file on its way in.
-    pub fn staging_path(&self) -> PathBuf {
+    pub fn staging_path(&self) -> Result<PathBuf> {
+        let dir = self.dir.join("staging");
         let n = self.staged.fetch_add(1, Ordering::Relaxed);
-        self.dir
-            .join("staging")
-            .join(format!("{}.{n}", std::process::id()))
+        if n == 0 {
+            fs::create_dir_all(&dir)?;
+        }
+        Ok(dir.join(format!("{}.{n}", std::process::id())))
+    }
+
+    /// Removes the staging area if nothing is left in it.
+    pub fn tidy(&self) {
+        let _ = fs::remove_dir(self.dir.join("staging"));
+    }
+
+    /// Share content between the tree and the store by hard link only,
+    /// without trying a reflink first.
+    pub fn hard_links_only(&self) {
+        self.reflinks.store(false, Ordering::Relaxed);
+    }
+
+    /// Makes the file at `path` stand on its own: if it shares its content
+    /// with a blob by hard link, it becomes a copy, so that writing to it
+    /// later cannot reach into the store.
+    pub fn detach(&self, path: &Path) -> Result<()> {
+        if fs::symlink_metadata(path)?.nlink() > 1 {
+            let staged = self.staging_path()?;
+            fs::copy(path, &staged)?;
+            fs::rename(&staged, path)?;
+        }
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(permissions.mode() | 0o200);
+        Ok(fs::set_permissions(path, permissions)?)
     }
 
     /// Makes `to` share `from`'s content without copying it. Fails with
@@ -175,7 +201,7 @@ impl Blobs {
     /// Takes a blob in from a stream, keeping it only if it is what it is
     /// said to be.
     pub fn ingest(&self, blob: &BlobId, size: u64, src: &mut dyn Read) -> Result<()> {
-        let staged = self.staging_path();
+        let staged = self.staging_path()?;
         let result = (|| {
             let mut file = File::create(&staged)?;
             let mut hasher = blake3::Hasher::new();
@@ -347,7 +373,7 @@ impl Repo {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let staged = self.blobs.staging_path();
+        let staged = self.blobs.staging_path()?;
         self.blobs
             .link(&self.blobs.path(blob), &staged)
             .with_context(|| format!("materialising {}", display(path)))?;

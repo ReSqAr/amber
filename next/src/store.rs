@@ -62,8 +62,10 @@ fn log_key(origin: &RepoId, seq: u64) -> [u8; 24] {
     key
 }
 
+/// Names are looked up without regard to case, so that two which differ
+/// only in case are never both used.
 fn name_key(repo: &RepoId, name: &str) -> Vec<u8> {
-    [&repo.0[..], name.as_bytes()].concat()
+    [&repo.0[..], name.to_ascii_lowercase().as_bytes()].concat()
 }
 
 fn options() -> Options {

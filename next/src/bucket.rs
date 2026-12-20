@@ -70,35 +70,40 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
 }
 
 /// The name a file gets in a store. Almost always its path. A path segment
-/// an object key cannot hold - not UTF-8, a control character, `.` or `..` -
-/// or that would be mistaken for something else - a leading `-`, a top-level
-/// `.amb` - is escaped: it gets a leading `-`, and `-` and every byte outside
-/// printable ASCII become `-` and two hex digits.
+/// that some place a store may live could not hold, or would read
+/// differently - anything outside a conservative set of ASCII characters, a
+/// trailing dot or space, a leading `-`, a top-level `.amb` - is escaped: it
+/// gets a leading `-`, and `-` and every byte in the way become `-` and two
+/// hex digits. Names are therefore plain ASCII, and two names differ in more
+/// than case (see [`crate::store`]) - a bucket, a FAT disk and a
+/// case-insensitive share all hold the same layout.
 pub fn store_name(path: &[u8]) -> String {
+    fn safe(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b" _-.,+=()[]!@&'".contains(&b)
+    }
     let mut name = String::with_capacity(path.len());
     for (i, segment) in path.split(|b| *b == b'/').enumerate() {
         if i > 0 {
             name.push('/');
         }
-        let plain = std::str::from_utf8(segment).ok().filter(|s| {
-            !s.is_empty()
-                && !s.starts_with('-')
-                && *s != "."
-                && *s != ".."
-                && !(i == 0 && *s == ".amb")
-                && !s.chars().any(char::is_control)
-        });
-        match plain {
-            Some(s) => name.push_str(s),
-            None => {
-                name.push('-');
-                for b in segment {
-                    if (0x20..0x7f).contains(b) && *b != b'-' {
-                        name.push(*b as char);
-                    } else {
-                        name.push_str(&format!("-{b:02x}"));
-                    }
-                }
+        let last = segment.len().wrapping_sub(1);
+        let ends_badly = |j: usize, b: u8| j == last && (b == b'.' || b == b' ');
+        let plain = segment.first() != Some(&b'-')
+            && !(i == 0 && segment == b".amb")
+            && segment
+                .iter()
+                .enumerate()
+                .all(|(j, b)| safe(*b) && !ends_badly(j, *b));
+        if plain {
+            name.extend(segment.iter().map(|b| *b as char));
+            continue;
+        }
+        name.push('-');
+        for (j, b) in segment.iter().enumerate() {
+            if safe(*b) && *b != b'-' && !ends_badly(j, *b) {
+                name.push(*b as char);
+            } else {
+                name.push_str(&format!("-{b:02x}"));
             }
         }
     }
@@ -203,6 +208,8 @@ impl Bucket {
     fn names(&self, from: &Repo, batch: &[Wanted]) -> Result<Vec<String>> {
         let wished: Vec<String> = batch.iter().map(|w| store_name(&w.path)).collect();
         let used = from.store.named(&self.info.id, &wished)?;
+        // Names differing only in case count as one: some places a store
+        // lives would hold them as one file.
         let mut taken: HashMap<String, BlobId> = HashMap::new();
         Ok(batch
             .iter()
@@ -210,13 +217,15 @@ impl Bucket {
             .zip(used)
             .map(|((w, name), used)| {
                 let free = used.is_none_or(|b| b == w.blob)
-                    && taken.get(&name).is_none_or(|b| *b == w.blob);
+                    && taken
+                        .get(&name.to_ascii_lowercase())
+                        .is_none_or(|b| *b == w.blob);
                 let name = if free {
                     name
                 } else {
                     distinct_name(&name, &w.blob)
                 };
-                taken.insert(name.clone(), w.blob);
+                taken.insert(name.to_ascii_lowercase(), w.blob);
                 name
             })
             .collect())
@@ -337,7 +346,7 @@ impl Remote for Bucket {
                     let name = state.and_then(|s| s.at).with_context(|| {
                         format!("the store does not record where it keeps blob {}", w.blob)
                     })?;
-                    Ok((name, into.blobs.staging_path()))
+                    Ok((name, into.blobs.staging_path()?))
                 })
                 .collect::<Result<_>>()?;
             self.objects.download(&files)?;

@@ -1,13 +1,15 @@
-use amber_next::model::Event;
+use amber_next::model::{Event, RepoId};
+use amber_next::ops::{self, Selector};
 use amber_next::remote::{self, Spec};
 use amber_next::repo::{Blobs, Repo, display};
 use amber_next::scan::{Mode, State, scan};
 use amber_next::ui::{Ui, Unit};
-use amber_next::{ops, wire};
+use amber_next::wire;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -17,6 +19,13 @@ struct Cli {
     /// Run as if started in this directory.
     #[arg(short = 'C', long, global = true)]
     path: Option<PathBuf>,
+    /// Share content between the tree and the blob store by reflink where
+    /// the filesystem can, by hard link where it cannot. The default.
+    #[arg(long, global = true, conflicts_with = "prefer_hard_links")]
+    prefer_ref_links: bool,
+    /// Share content between the tree and the blob store by hard link.
+    #[arg(long, global = true)]
+    prefer_hard_links: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -35,8 +44,14 @@ enum Cmd {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// List files whose content is not here, and who has it.
-    Missing,
+    /// List files whose content is not here - or not at a remote - and who
+    /// has it.
+    Missing {
+        remote: Option<String>,
+        /// Count per directory, to this depth, instead of listing files.
+        #[arg(short, long, num_args = 0..=1, default_missing_value = "0")]
+        summary: Option<usize>,
+    },
     /// List blobs held here that no file refers to any more.
     Orphaned,
     /// Stop tracking files.
@@ -101,19 +116,140 @@ fn connect(repo: &Repo, name: &str) -> Result<Box<dyn remote::Remote>> {
         .store
         .get_remote(name)?
         .with_context(|| format!("connection {name} not found"))?;
-    remote::connect(&spec)
+    remote::connect(&spec, name)
 }
 
 fn label(state: State) -> &'static str {
     match state {
         State::New => "new",
-        State::Ok => "ok",
-        State::Unstored => "unstored",
-        State::Modified => "modified",
+        State::Ok => "verified",
+        // The content is in the tree or in the blob store, but not both.
+        State::Unstored | State::Missing { available: true } => "incomplete",
+        State::Modified => "altered",
         State::Outdated => "outdated",
-        State::Missing { available: true } => "missing",
-        State::Missing { available: false } => "missing (not here)",
+        State::Missing { available: false } => "missing",
     }
+}
+
+/// Runs a status scan and returns its lines: one per file worth mentioning,
+/// and how many files are in each state.
+fn status(
+    repo: &Repo,
+    verbose: bool,
+    out: &mut Vec<String>,
+) -> Result<BTreeMap<&'static str, u64>> {
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    repo.ui.phase("checking", Unit::Bytes);
+    scan(repo, Mode::Status, &mut |item| {
+        *counts.entry(label(item.state)).or_default() += 1;
+        if verbose || item.state != State::Ok {
+            out.push(format!("{} {}", label(item.state), display(&item.path)));
+        }
+        Ok(())
+    })?;
+    out.sort();
+    Ok(counts)
+}
+
+/// A remote may be added if history can be shared with it without mixing
+/// up two unrelated collections: one side has nothing yet, or they already
+/// have a repository in common.
+fn related(repo: &Repo, remote: &mut dyn remote::Remote) -> Result<bool> {
+    let ours = repo.store.version_vector();
+    let theirs = remote.version_vector()?;
+    if repo.store.files(b"").next().is_none() || theirs.keys().any(|k| ours.contains_key(k)) {
+        return Ok(true);
+    }
+    // A repository that has only ever been named has nothing to mix up.
+    if theirs.values().sum::<u64>() > 16 {
+        return Ok(false);
+    }
+    let mut only_names = true;
+    remote.events_since(&Default::default(), &mut |entries| {
+        only_names &= entries
+            .iter()
+            .all(|e| matches!(e.event, Event::Repo { .. }));
+        Ok(())
+    })?;
+    Ok(only_names)
+}
+
+/// The files whose content `holder` lacks, listed or counted per directory.
+fn missing(
+    repo: &Repo,
+    holder: RepoId,
+    summary: Option<usize>,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let start = Instant::now();
+    let names = repo.store.repo_names()?;
+    let mut tracked = Vec::new();
+    for file in repo.store.files(b"") {
+        let (path, state) = file?;
+        tracked.extend(state.blob.map(|blob| (path, blob)));
+    }
+    let mut count = 0u64;
+    let mut dirs: BTreeMap<Vec<u8>, (u64, u64)> = BTreeMap::new();
+    for chunk in tracked.chunks(4096) {
+        let blobs: Vec<_> = chunk.iter().map(|(_, b)| *b).collect();
+        let held = repo.store.held(&holder, &blobs)?;
+        for ((path, blob), held) in chunk.iter().zip(held) {
+            let lacking = held.is_none();
+            count += u64::from(lacking);
+            match summary {
+                Some(depth) => {
+                    let mut parts: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
+                    parts.pop();
+                    parts.truncate(depth);
+                    for n in 0..=parts.len() {
+                        let tally = dirs.entry(parts[..n].join(&b'/')).or_default();
+                        tally.0 += u64::from(lacking);
+                        tally.1 += 1;
+                    }
+                }
+                None if lacking => {
+                    let mut holders: Vec<String> = repo
+                        .store
+                        .holders(blob)?
+                        .iter()
+                        .map(|r| names.get(r).cloned().unwrap_or_else(|| r.to_string()))
+                        .collect();
+                    holders.sort();
+                    holders.dedup();
+                    let detail = if holders.is_empty() {
+                        "(lost - no known location)".to_string()
+                    } else {
+                        format!("(exists in: {})", holders.join(", "))
+                    };
+                    out.push(format!("missing {} {detail}", display(path)));
+                }
+                None => {}
+            }
+        }
+    }
+    let took = start.elapsed();
+    match summary {
+        None if count == 0 => out.push("no files missing".into()),
+        None => out.push(format!(
+            "detected {count} missing files and {count} missing blobs in {took:.2?}"
+        )),
+        Some(_) => {
+            let total = dirs.remove(&Vec::new());
+            for (dir, (lacking, total)) in dirs {
+                if lacking > 0 {
+                    let dir = display(&dir);
+                    out.push(format!("{dir}/ {lacking} missing ({total} total)"));
+                }
+            }
+            out.push(match total {
+                Some((lacking, total)) => {
+                    format!("detected {lacking} missing files out of {total} files in {took:.2?}.")
+                }
+                None => format!("no files detected in {took:.2?}."),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -146,14 +282,24 @@ fn main() -> Result<()> {
 
     let root = Repo::find_root(&cwd)?;
     let mut repo = Repo::open(&root)?;
+    if cli.prefer_hard_links {
+        repo.blobs.hard_links_only();
+    }
     repo.ui = Ui::new(&Repo::log_dir(&root), std::io::stderr().is_terminal());
     let args: Vec<String> = std::env::args().skip(1).collect();
     repo.ui.log(|| format!("amber-next {}", args.join(" ")));
     let rel =
         |paths: &[PathBuf]| -> Result<Vec<_>> { paths.iter().map(|p| repo.rel(&cwd, p)).collect() };
+    let select = |path: &PathBuf| -> Result<Selector> {
+        Ok(Selector {
+            path: repo.rel(&cwd, path)?,
+            dir: path.as_os_str().as_bytes().ends_with(b"/"),
+        })
+    };
 
     // Lines are collected while a progress bar may be up and printed after.
     let mut out: Vec<String> = Vec::new();
+    let mut failure: Option<&str> = None;
     match cli.command {
         Cmd::Init { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
         Cmd::Add { verbose } => {
@@ -171,75 +317,88 @@ fn main() -> Result<()> {
             out.push(format!("added {added} files in {:.2?}", start.elapsed()));
         }
         Cmd::Status { verbose } => {
-            let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
-            repo.ui.phase("checking", Unit::Bytes);
-            scan(&repo, Mode::Status, &mut |item| {
-                *counts.entry(label(item.state)).or_default() += 1;
-                if verbose || item.state != State::Ok {
-                    out.push(format!("{} {}", label(item.state), display(&item.path)));
-                }
-                Ok(())
-            })?;
-            let summary: Vec<String> = counts.iter().map(|(k, v)| format!("{v} {k}")).collect();
-            out.push(format!("{} in {:.2?}", summary.join(", "), start.elapsed()));
+            let counts = status(&repo, verbose, &mut out)?;
+            let order = [
+                ("altered", "altered"),
+                ("new", "new"),
+                ("missing", "missing"),
+                ("outdated", "outdated"),
+                ("incomplete", "incomplete"),
+                ("verified", "materialised"),
+            ];
+            let parts: Vec<String> = order
+                .iter()
+                .filter_map(|(key, name)| counts.get(key).map(|n| format!("{n} {name} files")))
+                .collect();
+            out.push(if parts.is_empty() {
+                "no files detected".into()
+            } else {
+                format!("detected {} in {:.2?}", parts.join(", "), start.elapsed())
+            });
         }
-        Cmd::Missing => {
-            let names = repo.store.repo_names()?;
-            let mut tracked = Vec::new();
-            for file in repo.store.files(b"") {
-                let (path, state) = file?;
-                tracked.extend(state.blob.map(|blob| (path, blob)));
-            }
-            let mut count = 0u64;
-            for chunk in tracked.chunks(4096) {
-                let blobs: Vec<_> = chunk.iter().map(|(_, b)| *b).collect();
-                let held = repo.store.held(&repo.id(), &blobs)?;
-                for ((path, blob), held) in chunk.iter().zip(held) {
-                    if held.is_none() {
-                        count += 1;
-                        let holders: Vec<String> = repo
-                            .store
-                            .holders(blob)?
-                            .iter()
-                            .map(|r| names.get(r).cloned().unwrap_or_else(|| r.to_string()))
-                            .collect();
-                        let holders = holders.join(", ");
-                        out.push(format!("missing {} (exists in: {holders})", display(path)));
-                    }
-                }
-            }
-            out.push(format!("{count} files missing"));
+        Cmd::Missing {
+            remote: name,
+            summary,
+        } => {
+            let holder = match &name {
+                None => repo.id(),
+                Some(name) => connect(&repo, name)?.info()?.id,
+            };
+            missing(&repo, holder, summary, &mut out)?;
         }
         Cmd::Orphaned => {
             let orphaned = ops::orphaned(&repo)?;
-            let bytes: u64 = orphaned.iter().map(|(_, size)| size).sum();
-            out.extend(orphaned.iter().map(|(blob, _)| format!("orphaned {blob}")));
-            out.push(format!("{} orphaned blobs, {bytes} bytes", orphaned.len()));
+            for (blob, _, paths) in &orphaned {
+                if paths.is_empty() {
+                    out.push(format!("{blob} (no known file)"));
+                }
+                out.extend(paths.iter().map(|p| format!("{blob} {}", display(p))));
+            }
+            let bytes: u64 = orphaned.iter().map(|(_, size, _)| size).sum();
+            out.push(format!(
+                "{} orphaned blobs ({bytes} bytes) in {:.2?}",
+                orphaned.len(),
+                start.elapsed()
+            ));
         }
         Cmd::Remove { paths, hard } => {
-            let count = ops::rm(&repo, &rel(&paths)?, hard)?;
-            out.push(format!("removed {count} files"));
+            let selectors = paths.iter().map(select).collect::<Result<Vec<_>>>()?;
+            let report = ops::rm(&repo, &selectors, hard)?;
+            out.extend(report.lines);
+            failure = report.failed.then_some("remove encountered errors");
         }
         Cmd::Move {
             source,
             destination,
         } => {
-            let count = ops::mv(&repo, &rel(&[source])?[0], &rel(&[destination])?[0])?;
-            out.push(format!("moved {count} files"));
+            let report = ops::mv(&repo, &select(&source)?, &select(&destination)?)?;
+            out.extend(report.lines);
+            failure = report.failed.then_some("move encountered errors");
         }
-        Cmd::Fsck { remote: name } => {
-            let (checked, lost) = match &name {
-                None => ops::fsck(&repo)?,
-                Some(name) => {
-                    let mut remote = connect(&repo, name)?;
-                    remote::sync(&repo, remote.as_mut())?;
-                    let result = remote.verify(&repo)?;
-                    remote::sync(&repo, remote.as_mut())?;
-                    result
-                }
-            };
+        Cmd::Fsck { remote: None } => {
+            let (checked, lost) = ops::fsck(&repo)?;
+            out.extend(lost);
             out.push(format!(
-                "checked {checked} blobs in {:.2?}: {lost} lost",
+                "checked {checked} blobs in {:.2?}",
+                start.elapsed()
+            ));
+            // What that means for the tree.
+            let counts = status(&repo, false, &mut Vec::new())?;
+            let count = |key| counts.get(key).copied().unwrap_or(0);
+            out.push(match (count("altered"), count("incomplete")) {
+                (0, 0) => "found no altered and no incomplete files".into(),
+                (altered, incomplete) => {
+                    format!("detected {altered} altered files and {incomplete} incomplete files")
+                }
+            });
+        }
+        Cmd::Fsck { remote: Some(name) } => {
+            let mut remote = connect(&repo, &name)?;
+            remote::sync(&repo, remote.as_mut())?;
+            let (checked, lost) = remote.verify(&repo)?;
+            remote::sync(&repo, remote.as_mut())?;
+            out.push(format!(
+                "checked {checked} blobs at {name} in {:.2?}: {lost} lost",
                 start.elapsed()
             ));
         }
@@ -301,8 +460,15 @@ fn main() -> Result<()> {
                 }
                 other => bail!("unknown kind of remote: {other}"),
             };
-            // Make sure it answers before writing it down.
-            let info = remote::connect(&spec)?.info()?;
+            // Make sure it answers, and is no stranger, before writing it down.
+            let mut remote = remote::connect(&spec, &name)?;
+            let info = remote.info()?;
+            if !related(&repo, remote.as_mut())? {
+                bail!(
+                    "repository {} shares no history with this repository",
+                    info.name
+                );
+            }
             repo.store.put_remote(&name, &spec)?;
             out.push(format!("added remote {name}: repository {}", info.name));
         }
@@ -325,6 +491,7 @@ fn main() -> Result<()> {
         }
     }
 
+    repo.blobs.tidy();
     repo.ui.flush();
     let stdout = std::io::stdout();
     let mut stdout = std::io::BufWriter::new(stdout.lock());
@@ -332,5 +499,9 @@ fn main() -> Result<()> {
         writeln!(stdout, "{line}")?;
         repo.ui.log(|| line.clone());
     }
-    Ok(())
+    stdout.flush()?;
+    match failure {
+        Some(failure) => bail!("{failure}"),
+        None => Ok(()),
+    }
 }
