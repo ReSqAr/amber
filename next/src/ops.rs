@@ -4,10 +4,14 @@
 use crate::model::{BlobId, Event, RelPath, Seen, VersionVector};
 use crate::remote::under;
 use crate::repo::{Repo, display, hash_file, parallel, stat};
+use crate::store::CHUNK;
 use crate::ui::Unit;
+use anyhow::Context;
 use anyhow::{Result, bail};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The tracked files that are `path` or lie under it.
@@ -297,4 +301,155 @@ pub fn fsck(repo: &Repo) -> Result<(u64, Vec<String>)> {
     let (lines, events): (Vec<_>, Vec<_>) = lost.into_iter().unzip();
     repo.store.append(events, &[])?;
     Ok((blobs.len() as u64, lines))
+}
+
+/// What [`assimilate`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Assimilated {
+    /// Blobs taken in, and their bytes.
+    pub blobs: u64,
+    pub bytes: u64,
+    /// Files that were read, and files that did not have to be: nothing the
+    /// repository lacks has their size.
+    pub read: u64,
+    pub passed_over: u64,
+    /// Blobs still not here afterwards.
+    pub still_missing: u64,
+}
+
+struct Wanted {
+    blobs: HashSet<BlobId>,
+    /// How many wanted blobs have each size. A file of another size cannot
+    /// be one of them and is not read.
+    sizes: HashMap<u64, u64>,
+    /// Wanted blobs nobody recorded a size for; while there are any, every
+    /// file has to be read.
+    unsized_blobs: u64,
+    found: Vec<Event>,
+    done: Assimilated,
+}
+
+/// Looks through the files under `source` - an old copy of the collection,
+/// a backup, anything - for content this repository's files need and does
+/// not hold, and takes it into the blob store: by reflink where the
+/// filesystem allows, by a verified copy where not. `source` is only read. Nothing is taken on trust: a file is used only if its content
+/// hashes to a blob that is wanted.
+pub fn assimilate(repo: &Repo, source: &Path) -> Result<Assimilated> {
+    let source = source
+        .canonicalize()
+        .with_context(|| format!("{} does not exist", source.display()))?;
+    let own = repo.root().join(crate::repo::DIR);
+    if source.starts_with(&own) || own.starts_with(&source) {
+        bail!("{} holds this repository itself", source.display());
+    }
+
+    // What is wanted: the content of every current file that is not here.
+    let me = repo.id();
+    let mut current: Vec<BlobId> = Vec::new();
+    for file in repo.store.files(b"") {
+        current.extend(file?.1.blob);
+    }
+    current.sort();
+    current.dedup();
+    let known = repo.store.blob_sizes()?;
+    let mut wanted = Wanted {
+        blobs: HashSet::new(),
+        sizes: HashMap::new(),
+        unsized_blobs: 0,
+        found: Vec::new(),
+        done: Assimilated::default(),
+    };
+    for chunk in current.chunks(CHUNK) {
+        for (blob, held) in chunk.iter().zip(repo.store.held(&me, chunk)?) {
+            if held.is_none() {
+                wanted.blobs.insert(*blob);
+                match known.get(blob) {
+                    Some(size) => *wanted.sizes.entry(*size).or_default() += 1,
+                    None => wanted.unsized_blobs += 1,
+                }
+            }
+        }
+    }
+    drop(known);
+
+    // Hard links to one file are one file: read once.
+    let mut inodes = HashSet::new();
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let walker = ignore::WalkBuilder::new(&source)
+        .standard_filters(false)
+        .follow_links(false)
+        .build();
+    for entry in walker {
+        let entry = entry?;
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            let meta = entry.metadata()?;
+            if inodes.insert((meta.dev(), meta.ino())) {
+                files.push((entry.into_path(), meta.len()));
+            }
+        }
+    }
+    drop(inodes);
+
+    repo.ui.phase("assimilating", Unit::Bytes);
+    repo.ui.grow(files.iter().map(|(_, size)| size).sum());
+    let wanted = Mutex::new(wanted);
+    let record = |found: Vec<Event>| repo.store.append(found, &[]);
+    parallel(num_cpus::get(), &files, |(path, size)| {
+        let worth_reading = {
+            let mut w = wanted.lock().expect("wanted");
+            let worth = !w.blobs.is_empty()
+                && (w.unsized_blobs > 0 || w.sizes.get(size).is_some_and(|n| *n > 0));
+            if worth {
+                w.done.read += 1;
+            } else {
+                w.done.passed_over += 1;
+            }
+            worth
+        };
+        if worth_reading {
+            let (blob, read) = hash_file(path)?;
+            let claimed = {
+                let mut w = wanted.lock().expect("wanted");
+                let claimed = w.blobs.remove(&blob);
+                if claimed {
+                    match w.sizes.get_mut(&read) {
+                        Some(n) if *n > 0 => *n -= 1,
+                        _ => w.unsized_blobs = w.unsized_blobs.saturating_sub(1),
+                    }
+                }
+                claimed
+            };
+            if claimed {
+                repo.blobs.ingest_foreign(&blob, read, path)?;
+                repo.ui
+                    .log(|| format!("assimilated {blob} from {}", path.display()));
+                let batch = {
+                    let mut w = wanted.lock().expect("wanted");
+                    w.done.blobs += 1;
+                    w.done.bytes += read;
+                    w.found.push(Event::Blob {
+                        repo: me,
+                        blob,
+                        size: read,
+                        present: true,
+                        at: None,
+                    });
+                    // Recorded as it goes, so an interrupted run keeps
+                    // what it found.
+                    (w.found.len() >= 1024).then(|| std::mem::take(&mut w.found))
+                };
+                if let Some(batch) = batch {
+                    record(batch)?;
+                }
+            }
+        }
+        repo.ui.inc(*size);
+        Ok(())
+    })?;
+    repo.ui.done();
+
+    let mut wanted = wanted.into_inner().expect("wanted");
+    record(std::mem::take(&mut wanted.found))?;
+    wanted.done.still_missing = wanted.blobs.len() as u64;
+    Ok(wanted.done)
 }

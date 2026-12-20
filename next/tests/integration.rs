@@ -60,6 +60,24 @@ fn tree(repo: &Repo) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Every file under a directory and its content.
+fn tree_of(root: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                found.insert(name, fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
 /// What the repository says each path is, tombstones left out.
 fn files(repo: &Repo) -> BTreeMap<RelPath, String> {
     repo.store
@@ -609,4 +627,58 @@ fn keys_are_read_per_repository_and_remote_from_a_private_file() {
     // A section has to say everything: nothing is filled in from elsewhere.
     fs::write(&file, format!("[{mine}.offsite]\nregion = \"hel1\"\n")).unwrap();
     assert!(credentials::read(&file, &mine, "offsite").is_err());
+}
+
+#[test]
+fn content_is_taken_from_an_old_copy_instead_of_being_transferred() {
+    let (a_dir, mut a) = init("a");
+    write(a_dir.path(), "2019/one.jpg", "first photo");
+    write(a_dir.path(), "2019/two.jpg", "second photo, longer");
+    write(a_dir.path(), "2019/copy of one.jpg", "first photo");
+    write(a_dir.path(), "empty.txt", "");
+    write(a_dir.path(), "only-in-a.jpg", "nowhere else to be found");
+    add(&a);
+    let (b_dir, b) = init("b");
+    remote::sync(&b, &mut a).unwrap();
+    let missing = |repo: &Repo| {
+        let states = status(repo);
+        states
+            .values()
+            .filter(|s| matches!(s, State::Missing { .. }))
+            .count()
+    };
+    assert_eq!(missing(&b), 5);
+
+    // An old copy of the collection: other names, other folders, an old
+    // blob store, files nobody asked for.
+    let old = TempDir::new().unwrap();
+    write(old.path(), "Bilder/alt/IMG_1.jpg", "first photo");
+    write(old.path(), ".amb/blobs/ab/cd/ef", "second photo, longer");
+    write(old.path(), "Bilder/leer", "");
+    write(
+        old.path(),
+        "Bilder/unrelated.jpg",
+        "something else entirely!",
+    );
+    write(old.path(), "notes.txt", "of a size nothing missing has");
+    let before = tree_of(old.path());
+
+    let done = ops::assimilate(&b, old.path()).unwrap();
+    assert_eq!((done.blobs, done.still_missing), (3, 1));
+    // Only files whose size a missing blob has were read at all.
+    assert_eq!((done.read, done.passed_over), (4, 1));
+    assert_eq!(remote::materialise(&b).unwrap(), 4);
+    assert_eq!(missing(&b), 1);
+    let (ours, theirs) = (tree(&b), tree(&a));
+    assert_eq!(ours.len(), 4);
+    assert!(ours.iter().all(|(path, content)| theirs[path] == *content));
+    assert_eq!(tree_of(old.path()), before, "the old copy is untouched");
+
+    // The repositories agree on who holds what, and a second run reads
+    // only the one file that is as long as what is still missing.
+    remote::sync(&b, &mut a).unwrap();
+    assert_eq!(a.store.version_vector(), b.store.version_vector());
+    let again = ops::assimilate(&b, old.path()).unwrap();
+    assert_eq!((again.blobs, again.read, again.still_missing), (0, 1, 1));
+    assert!(ops::assimilate(&b, &b_dir.path().join(".amb")).is_err());
 }

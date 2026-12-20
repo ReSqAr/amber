@@ -68,6 +68,10 @@ enum Cmd {
         source: PathBuf,
         destination: PathBuf,
     },
+    /// Search a directory outside the repository - an old copy, a backup -
+    /// for content the repository lacks, and take it in without copying
+    /// where the filesystem allows. The directory is only read.
+    Assimilate { source: PathBuf },
     /// Check that every blob is still what it should be - here, or at a remote.
     Fsck { remote: Option<String> },
     /// Exchange history with a remote and bring the tree up to date.
@@ -374,6 +378,21 @@ fn main() -> Result<()> {
             let report = ops::mv(&repo, &select(&source)?, &select(&destination)?)?;
             out.extend(report.lines);
             failure = report.failed.then_some("move encountered errors");
+        }
+        Cmd::Assimilate { source } => {
+            let done = ops::assimilate(&repo, &cwd.join(source))?;
+            out.push(format!(
+                "assimilated {} blobs ({} bytes) in {:.2?}: read {} files, passed over {} \
+                 that could not be needed, {} blobs still missing",
+                done.blobs,
+                done.bytes,
+                start.elapsed(),
+                done.read,
+                done.passed_over,
+                done.still_missing
+            ));
+            let changed = remote::materialise(&repo)?;
+            out.push(format!("materialised {changed} files"));
         }
         Cmd::Fsck { remote: None } => {
             let (checked, lost) = ops::fsck(&repo)?;

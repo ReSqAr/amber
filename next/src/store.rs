@@ -486,6 +486,19 @@ impl Store {
             .collect()
     }
 
+    /// The size of every blob anyone has ever been recorded as holding.
+    pub fn blob_sizes(&self) -> Result<HashMap<BlobId, u64>> {
+        let mut sizes = HashMap::new();
+        for item in self.db.iterator_cf(self.cf(BLOBS), IteratorMode::Start) {
+            let (k, v) = item?;
+            if k.len() == 48 {
+                let blob = BlobId(k[..32].try_into().expect("32 bytes"));
+                sizes.insert(blob, dec::<BlobState>(&v)?.size);
+            }
+        }
+        Ok(sizes)
+    }
+
     /// Every blob `repo` is recorded as holding.
     pub fn blobs_of(&self, repo: &RepoId) -> Result<Vec<(BlobId, BlobState)>> {
         let mut blobs = Vec::new();

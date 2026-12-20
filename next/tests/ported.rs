@@ -352,21 +352,67 @@ impl Env {
     }
 }
 
-fn run_case(file: &str, case: &str) {
-    if case.ends_with("ref_links") && !reflinks_work() {
-        eprintln!("skipped: this filesystem has no reflinks");
-        return;
-    }
+fn run_script(script: &str) {
     let root = tempfile::tempdir().unwrap();
     let mut env = Env {
         root: root.path().canonicalize().unwrap(),
         served: HashMap::new(),
         output: String::new(),
     };
-    for (number, line) in script(file, case).lines().enumerate() {
+    for (number, line) in script.lines().enumerate() {
         println!("[{:2}] {}", number + 1, line.trim());
         env.run(line);
     }
+}
+
+/// Not one of the original cases: `assimilate` is new. Written in the same
+/// language so that it goes through the command line like they do.
+#[test]
+fn assimilate_takes_content_from_an_old_copy() {
+    run_script(
+        r#"
+        @a amber init a
+        @a write_file 2019/one.jpg "first photo"
+        @a write_file 2019/two.jpg "second photo, longer"
+        @a write_file only-in-a.jpg "nowhere else to be found"
+        @a amber add
+        @b amber init b
+        @b amber remote add a local $ROOT/a
+        @b amber sync a
+        @b amber missing
+        assert_output_contains "detected 3 missing files"
+
+        # an old copy, laid out differently, with an old blob store in it
+        @old write_file Bilder/IMG_1.jpg "first photo"
+        @old write_file .amb/blobs/ab/cd/ef "second photo, longer"
+        @old write_file Bilder/unrelated.txt "x"
+
+        @b amber assimilate $ROOT/old
+        assert_output_contains "assimilated 2 blobs"
+        assert_output_contains "1 blobs still missing"
+        assert_output_contains "materialised 2 files"
+        @b assert_exists 2019/one.jpg "first photo"
+        @b assert_exists 2019/two.jpg "second photo, longer"
+        @b assert_does_not_exist only-in-a.jpg
+        @old assert_exists Bilder/IMG_1.jpg "first photo"
+        @b amber missing
+        assert_output_contains "missing only-in-a.jpg (exists in: a)"
+
+        # the rest comes the usual way, and a knows what b found by itself
+        @b amber pull a
+        assert_output_contains "pulled 1 blobs"
+        assert_equal a b
+        @b expect "does not exist" amber assimilate $ROOT/nowhere
+        "#,
+    );
+}
+
+fn run_case(file: &str, case: &str) {
+    if case.ends_with("ref_links") && !reflinks_work() {
+        eprintln!("skipped: this filesystem has no reflinks");
+        return;
+    }
+    run_script(&script(file, case));
 }
 
 macro_rules! cases {

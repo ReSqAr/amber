@@ -6,7 +6,8 @@ whether a simpler design holds up at the size amber is used at (around
 repository format.
 
 It covers `init`, `add`, `status`, `missing`, `orphaned`, `remove`, `move`,
-`fsck`, `sync`, `push`, `pull`, `remote`, `config set-name` and `serve`, with
+`fsck`, `sync`, `push`, `pull`, `remote`, `config set-name`, `serve` and
+the new `assimilate`, with
 a progress bar and a log file per run - the same commands, flags and output
 as today. About 4,000 lines, against roughly 20,000.
 
@@ -171,9 +172,38 @@ What behaves differently on purpose:
   size and modification time still match, and reads the file only otherwise.
 - `--rclone-transfers` and `--rclone-checkers` are gone with rclone.
 
+## Moving an existing collection over
+
+There is no in-place conversion, and none is needed:
+
+1. **The main repository**: move the old `.amb` away, `init`, `add`. Every
+   file is hashed once; nothing is copied.
+2. **The bucket**: start an empty one (or a new prefix) and `push`.
+3. **Every other copy** - a portable disk, another machine: move the old
+   data aside, `init` a new repository next to it, add the main repository
+   as a remote and `sync`. Every file is now known and missing. Then
+
+   ```sh
+   amber-next assimilate ../unused/old-photos
+   ```
+
+   reads through the old copy and takes in whatever the repository is
+   missing - by reflink where the filesystem has them (btrfs, XFS, APFS:
+   no data is written and no space used), by a verified copy elsewhere -
+   and puts the files in place. What it could not find, `pull` fetches.
+
+`assimilate` goes by content only: names and layout of the old copy do not
+matter, so it can be pointed at the old tree, at an old `.amb/blobs`, at a
+backup, or at all of them at once. It reads a file only if something still
+missing has exactly its size, so a tree and an old blob store holding the
+same photos are read once, not twice (39,920 files in such a copy: 20,001
+read, 2.5 s). The old copy is never written to and can be deleted
+afterwards. An interrupted run keeps what it found.
+
 ## What is not here
 
-- Migration from an existing repository or an existing rclone store.
+- Conversion of an existing repository or rclone store in place; see
+  "Moving an existing collection over" for what replaces it.
 - Windows, by decision.
 - A run against a real S3 provider, and one at 400 GB. The soak test has
   been run at 5 GB against a local S3 server and real SSH; pointing it at

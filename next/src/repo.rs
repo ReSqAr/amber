@@ -99,6 +99,8 @@ pub struct Blobs {
     /// asked once rather than once per file.
     reflinks: AtomicBool,
     staged: AtomicU64,
+    /// Whether the staging area has been made.
+    staging: std::sync::Mutex<bool>,
 }
 
 impl Blobs {
@@ -113,6 +115,7 @@ impl Blobs {
             dir,
             reflinks: AtomicBool::new(true),
             staged: AtomicU64::new(0),
+            staging: std::sync::Mutex::new(false),
         })
     }
 
@@ -128,10 +131,14 @@ impl Blobs {
     /// A name nothing else is using, for a file on its way in.
     pub fn staging_path(&self) -> Result<PathBuf> {
         let dir = self.dir.join("staging");
-        let n = self.staged.fetch_add(1, Ordering::Relaxed);
-        if n == 0 {
+        // Made on first use, and everyone who arrives meanwhile waits for it.
+        let mut made = self.staging.lock().expect("staging");
+        if !*made {
             fs::create_dir_all(&dir)?;
+            *made = true;
         }
+        drop(made);
+        let n = self.staged.fetch_add(1, Ordering::Relaxed);
         Ok(dir.join(format!("{}.{n}", std::process::id())))
     }
 
@@ -263,6 +270,24 @@ impl Blobs {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(_) => self.ingest(blob, size, &mut File::open(src)?),
         }
+    }
+
+    /// Takes a blob in from a file that is not amber's: a reflink if the
+    /// filesystem can, a verified copy if not. Never a hard link - the file
+    /// stays its owner's to change or delete.
+    pub fn ingest_foreign(&self, blob: &BlobId, size: u64, src: &Path) -> Result<()> {
+        let blob_path = self.path(blob);
+        if blob_path.exists() {
+            return Ok(());
+        }
+        if self.reflinks.load(Ordering::Relaxed) {
+            let staged = self.staging_path()?;
+            match reflink_copy::reflink(src, &staged) {
+                Ok(()) => return self.accept(blob, &staged),
+                Err(_) => self.reflinks.store(false, Ordering::Relaxed),
+            }
+        }
+        self.ingest(blob, size, &mut File::open(src)?)
     }
 
     /// Takes a blob that turned out not to be what its name says out of the
