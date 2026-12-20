@@ -29,6 +29,11 @@ BUCKET_DIR = os.environ.get("BUCKET_DIR", "")  # the bucket as plain files, if v
 PEER = os.environ.get("PEER", "")  # user@host:/path of a repository reached over ssh
 PEER_DIR = os.environ.get("PEER_DIR", "")  # that repository as plain files, if visible
 SEED = int(os.environ.get("SEED", "1"))
+# The binary reads a bucket's endpoint and keys from a file only; the test
+# writes that file - into its own directory, not the user's - from these.
+S3 = {key: os.environ.get(f"S3_{key.upper()}", "")
+      for key in ("endpoint", "region", "access_key_id", "secret_access_key")}
+CONFIG = os.path.join(WORK, "config")
 JOBS = os.cpu_count() or 4
 MB = 1024 * 1024
 
@@ -161,7 +166,7 @@ def amber(repo, *args, step=None, moved=None, fails=False):
     is expected to."""
     start = time.time()
     process = subprocess.Popen([AMBER, "-C", repo, *args], stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True)
+                               stderr=subprocess.STDOUT, text=True, env=ENV)
     output = process.stdout.read()
     _, status, usage = os.wait4(process.pid, 0)
     process.returncode = status
@@ -176,6 +181,19 @@ def amber(repo, *args, step=None, moved=None, fails=False):
     return output
 
 
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")} | {"XDG_CONFIG_HOME": CONFIG}
+
+
+def init(repo, name):
+    """Creates a repository and files the bucket's keys under its id."""
+    repo_id = amber(repo, "init", name).strip().rsplit("(", 1)[1].rstrip(")")
+    if S3_URL:
+        os.makedirs(os.path.join(CONFIG, "amber"), exist_ok=True)
+        path = os.path.join(CONFIG, "amber", "remotes.toml")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+            f.write(f"[{repo_id}.s3]\n" + "".join(f'{k} = "{v}"\n' for k, v in S3.items()) + "\n")
+
+
 def ssh(command):
     host, _ = PEER.split(":", 1)
     return subprocess.run(["ssh", host, command], capture_output=True, text=True)
@@ -184,7 +202,8 @@ def ssh(command):
 def reachable(url):
     host, _, port = url.split("//", 1)[1].split("/")[0].partition(":")
     try:
-        socket.create_connection((host, int(port or 443)), timeout=2).close()
+        default = 80 if url.startswith("http://") else 443
+        socket.create_connection((host, int(port or default)), timeout=2).close()
         return True
     except OSError:
         return False
@@ -202,7 +221,7 @@ def main():
     rng = random.Random(SEED)
     pool = ProcessPoolExecutor(JOBS)
     a, b = os.path.join(WORK, "a"), os.path.join(WORK, "b")
-    for repo in (a, b):
+    for repo in (a, b, CONFIG):
         shutil.rmtree(repo, ignore_errors=True)
         os.makedirs(repo)
 
@@ -222,7 +241,7 @@ def main():
     contents = set(manifest.values())  # every content ever pushed
 
     log("== add")
-    amber(a, "init", "a")
+    init(a, "a")
     out = amber(a, "add", step="add", moved=total)
     check("add takes every file", f"added {len(files)} files" in out, out[-200:])
     out = amber(a, "status", step="status (unchanged tree)")
@@ -235,8 +254,7 @@ def main():
         log(f"== push to {S3_URL}")
         if BUCKET_DIR:
             os.makedirs(BUCKET_DIR, exist_ok=True)  # a directory is a bucket to this server
-        if os.environ.get("AWS_ENDPOINT"):
-            wait_for("the S3 server", lambda: reachable(os.environ["AWS_ENDPOINT"]))
+        wait_for("the S3 server", lambda: reachable(S3["endpoint"]))
         amber(a, "remote", "add", "s3", "s3", S3_URL)
         unique = sum({s: files[p] for p, s in manifest.items()}.values())
         out = amber(a, "push", "s3", step="push to s3", moved=unique)
@@ -252,18 +270,18 @@ def main():
             check("files sit in the bucket under their own names", all(p in objects for p in plain))
 
         log("== pull into a fresh repository, interrupted half way")
-        amber(b, "init", "b")
+        init(b, "b")
         amber(b, "remote", "add", "s3", "s3", S3_URL)
         # Roughly a third of the way in - sending took about as long.
         patience = max(0.3, next(t for s, t, _, _ in results if s == "push to s3") / 3)
         process = subprocess.Popen([AMBER, "-C", b, "pull", "s3"], stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+                                   stderr=subprocess.DEVNULL, env=ENV)
         time.sleep(patience)
         interrupted = process.poll() is None
         process.send_signal(signal.SIGKILL)
         process.wait()
         log(f"   killed after {patience:.1f}s ({'mid-transfer' if interrupted else 'it had already finished'})")
-        out = amber(b, "pull", "s3", step="pull from s3 (the rest, after the kill)")
+        out = amber(b, "pull", "s3", step="pull from s3 (after the kill)")
         check("the resumed pull completes", "pulled" in out, out[-200:])
         out = amber(b, "status", step="status (after pull)")
         check("b: status is clean", f"detected {len(files)} materialised files" in out, out[-200:])

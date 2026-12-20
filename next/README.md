@@ -71,9 +71,11 @@ access_key_id = "..."
 secret_access_key = "..."
 ```
 
-`init` prints the repository's id, and a command that finds no keys prints
-the section to fill in. Anything a section leaves out - or everything, if
-there is no section - is taken from the `AWS_*` environment variables.
+`init` prints the repository's id, and a command that finds no section
+prints the one to fill in. There is no fallback: a section has to give all
+four values, and the `AWS_*` environment variables are never read - a remote
+cannot end up reading, writing or deleting anywhere but where its section
+says.
 
 **Transfers run in parallel.** Eight blobs at a time between repositories -
 over SSH on eight connections that only touch the blob store, beside the one
@@ -175,7 +177,7 @@ What behaves differently on purpose:
 - Windows, by decision.
 - A run against a real S3 provider, and one at 400 GB. The soak test has
   been run at 5 GB against a local S3 server and real SSH; pointing it at
-  Hetzner Object Storage is a matter of four environment variables
+  Hetzner Object Storage is a matter of four settings
   ([`soak/README.md`](soak/README.md)).
 - Taking in files that something else put into a bucket. A bucket can be
   read by anything, but only amber adds to it.

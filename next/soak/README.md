@@ -61,10 +61,10 @@ The run ends with a table of wall time, throughput and peak memory per step.
 | `BUCKET_DIR` | set | the bucket as a directory, for the independent check; empty skips it |
 | `PEER` | `root@peer:/data/peer` | repository to push to over SSH; empty skips it |
 | `PEER_DIR` | set | that repository as a directory, for the independent check |
-| `AWS_*` | local server | endpoint and credentials, as the S3 backend reads them |
+| `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | local server | written by the test into the credentials file `amber-next` reads |
 
 The script needs only Python 3, `amber-next` and `ssh`, so it also runs
-outside Docker: `SIZE_GB=1 WORK=/tmp/soak PEER= S3_URL=... ./soak.py`.
+outside Docker: `SIZE_GB=1 WORK=/tmp/soak PEER= S3_URL=... S3_ENDPOINT=... ./soak.py`.
 
 ## Against a real bucket
 
@@ -74,21 +74,20 @@ The independent look into the bucket is not possible then, so `BUCKET_DIR`
 is emptied; everything else is checked as before.
 
 ```sh
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+export S3_ACCESS_KEY_ID=... S3_SECRET_ACCESS_KEY=...
 docker compose -f next/soak/docker-compose.yml run --rm --no-deps \
     -e SIZE_GB=5 -e PEER= -e BUCKET_DIR= \
     -e S3_URL=s3://my-bucket/soak-test \
-    -e AWS_ENDPOINT=https://fsn1.your-objectstorage.com -e AWS_REGION=fsn1 \
-    -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+    -e S3_ENDPOINT=https://fsn1.your-objectstorage.com -e S3_REGION=fsn1 \
+    -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
     driver
 ```
 
 (`fsn1`, `nbg1` or `hel1`, wherever the bucket lives.) This has not been
-run: it needs an account. It is the same configuration a real repository
-would use, except that there the endpoint and keys belong in
-`~/.config/amber/remotes.toml` rather than the environment (see the main
-README); the test uses the environment because that is what a container is
-given.
+run: it needs an account. `amber-next` itself never reads these variables,
+nor `AWS_*`: the test writes them into a `remotes.toml` of its own, in the
+form a real repository's `~/.config/amber/remotes.toml` has (see the main
+README).
 
 ## Result of the run made while writing this
 

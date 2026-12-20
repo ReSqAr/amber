@@ -14,8 +14,9 @@
 //! secret_access_key = "..."
 //! ```
 //!
-//! Whatever a section leaves out is taken from the usual `AWS_*` environment
-//! variables, which are also all there is to go on without a section.
+//! There is no other source. In particular the `AWS_*` environment variables
+//! are not consulted: a remote must never end up reading, writing or
+//! deleting somewhere other than where its section says.
 
 use crate::model::RepoId;
 use anyhow::{Context, Result, bail};
@@ -24,13 +25,13 @@ use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct S3Settings {
-    pub endpoint: Option<String>,
-    pub region: Option<String>,
-    pub access_key_id: Option<String>,
-    pub secret_access_key: Option<String>,
+    pub endpoint: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
 }
 
 // The secret stays out of logs and error messages.
@@ -84,25 +85,15 @@ pub fn read(file: &Path, repo: &RepoId, remote: &str) -> Result<Option<S3Setting
 }
 
 /// The settings for `remote` of the repository `repo`. Fails, saying what
-/// to write where, if neither the file nor the environment holds a key.
+/// to write where, if the file has no section for it.
 pub fn lookup(repo: &RepoId, remote: &str) -> Result<S3Settings> {
-    let file = path();
-    let found = match &file {
-        Some(file) => read(file, repo, remote)?,
-        None => None,
-    };
-    let in_environment = std::env::var_os("AWS_ACCESS_KEY_ID").is_some();
-    match found {
+    let file = path().context("neither XDG_CONFIG_HOME nor HOME is set")?;
+    match read(&file, repo, remote)? {
         Some(settings) => Ok(settings),
-        None if in_environment => Ok(S3Settings::default()),
-        None => {
-            let file = file.map_or("~/.config/amber/remotes.toml".into(), |f| {
-                f.display().to_string()
-            });
-            bail!(
-                "no credentials for remote {remote}. Add this to {file} (and chmod 600 it):\n\n{}",
-                template(repo, remote)
-            )
-        }
+        None => bail!(
+            "no credentials for remote {remote}. Add this to {} (and chmod 600 it):\n\n{}",
+            file.display(),
+            template(repo, remote)
+        ),
     }
 }

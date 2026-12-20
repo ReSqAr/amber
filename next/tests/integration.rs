@@ -585,25 +585,28 @@ fn keys_are_read_per_repository_and_remote_from_a_private_file() {
     let (mine, other) = (RepoId([7; 16]), RepoId([8; 16]));
     assert_eq!(credentials::read(&file, &mine, "offsite").unwrap(), None);
 
-    let text = format!(
-        "{}\n[{mine}.\"second one\"]\nregion = \"hel1\"\n",
-        credentials::template(&mine, "offsite").replace("\"...\"", "\"x\"")
-    );
-    fs::write(&file, text).unwrap();
+    let section = credentials::template(&mine, "offsite").replace("\"...\"", "\"x\"");
+    let second = section
+        .replace("offsite", "second one")
+        .replace("region = \"x\"", "region = \"hel1\"");
+    fs::write(&file, format!("{section}\n{second}")).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     let refused = credentials::read(&file, &mine, "offsite").unwrap_err();
     assert!(refused.to_string().contains("chmod 600"), "{refused}");
 
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     let offsite = credentials::read(&file, &mine, "offsite").unwrap().unwrap();
-    assert_eq!(offsite.secret_access_key.as_deref(), Some("x"));
-    assert_eq!(offsite.region.as_deref(), Some("x"));
+    assert_eq!(offsite.secret_access_key, "x");
+    assert_eq!(offsite.region, "x");
     let second = credentials::read(&file, &mine, "second one")
         .unwrap()
         .unwrap();
-    assert_eq!(second.region.as_deref(), Some("hel1"));
-    assert_eq!(second.access_key_id, None);
+    assert_eq!(second.region, "hel1");
     assert_eq!(credentials::read(&file, &mine, "elsewhere").unwrap(), None);
     assert_eq!(credentials::read(&file, &other, "offsite").unwrap(), None);
     assert!(!format!("{offsite:?}").contains("secret_access_key"));
+
+    // A section has to say everything: nothing is filled in from elsewhere.
+    fs::write(&file, format!("[{mine}.offsite]\nregion = \"hel1\"\n")).unwrap();
+    assert!(credentials::read(&file, &mine, "offsite").is_err());
 }

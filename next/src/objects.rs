@@ -123,9 +123,8 @@ pub struct S3 {
 }
 
 impl S3 {
-    /// `url` is `s3://bucket/prefix`. Credentials, region and endpoint come
-    /// from `settings`, and what those leave out from the usual `AWS_*`
-    /// environment variables.
+    /// `url` is `s3://bucket/prefix`. Endpoint, region and keys come from
+    /// `settings` and from nowhere else.
     pub fn new(url: &str, settings: &S3Settings) -> Result<Self> {
         let rest = url
             .strip_prefix("s3://")
@@ -138,21 +137,14 @@ impl S3 {
             "" => String::new(),
             p => format!("{p}/"),
         };
-        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
-        if let Some(endpoint) = &settings.endpoint {
-            builder = builder
-                .with_endpoint(endpoint)
-                .with_allow_http(endpoint.starts_with("http://"));
-        }
-        if let Some(region) = &settings.region {
-            builder = builder.with_region(region);
-        }
-        if let Some(id) = &settings.access_key_id {
-            builder = builder.with_access_key_id(id);
-        }
-        if let Some(secret) = &settings.secret_access_key {
-            builder = builder.with_secret_access_key(secret);
-        }
+        // Built from the settings alone - never from the environment.
+        let builder = AmazonS3Builder::new()
+            .with_bucket_name(bucket)
+            .with_endpoint(&settings.endpoint)
+            .with_allow_http(settings.endpoint.starts_with("http://"))
+            .with_region(&settings.region)
+            .with_access_key_id(&settings.access_key_id)
+            .with_secret_access_key(&settings.secret_access_key);
         let store = builder.build()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
