@@ -1,0 +1,29 @@
+[package]
+name = "amber-next"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Experiment: amber's core on one database, a version-vector log and a stdio protocol"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+futures = "0.3"
+ignore = "0"
+num_cpus = "1"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+postcard = { version = "1", features = ["use-std"] }
+reflink-copy = "0"
+rocksdb = "0"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

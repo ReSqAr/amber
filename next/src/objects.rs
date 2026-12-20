@@ -1,0 +1,247 @@
+//! A place that keeps named objects and does nothing else: a directory, or a
+//! bucket in anything that speaks the S3 protocol.
+
+use anyhow::{Context, Result, bail};
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::path::Path as Key;
+use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub trait Objects {
+    /// The keys starting with `prefix`.
+    fn list(&mut self, prefix: &str) -> Result<Vec<String>>;
+    fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>>;
+    fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()>;
+    /// Stores each file under its key - several at once where that helps.
+    fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()>;
+    /// Fetches each key into its file.
+    fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()>;
+}
+
+// ---- a directory ----------------------------------------------------------
+
+pub struct Dir {
+    root: PathBuf,
+    staged: u64,
+}
+
+impl Dir {
+    pub fn new(root: &Path) -> Result<Self> {
+        fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            staged: 0,
+        })
+    }
+
+    /// Writes through a temporary name, so an object is there whole or not
+    /// at all.
+    fn place(&mut self, key: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+        let target = self.root.join(key);
+        fs::create_dir_all(target.parent().expect("key has a parent"))?;
+        self.staged += 1;
+        let staged = self
+            .root
+            .join(format!(".incoming.{}.{}", std::process::id(), self.staged));
+        write(&staged)?;
+        Ok(fs::rename(&staged, &target)?)
+    }
+}
+
+impl Objects for Dir {
+    fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut dirs = vec![self.root.join(prefix)];
+        while let Some(dir) = dirs.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                } else if let Ok(rel) = entry.path().strip_prefix(&self.root) {
+                    keys.push(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.root.join(key)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        self.place(key, |staged| fs::write(staged, &bytes))
+    }
+
+    fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
+        for (key, path) in files {
+            self.place(key, |staged| fs::copy(path, staged).map(|_| ()))?;
+        }
+        Ok(())
+    }
+
+    fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
+        for (key, path) in files {
+            fs::copy(self.root.join(key), path).with_context(|| format!("fetching {key}"))?;
+        }
+        Ok(())
+    }
+}
+
+// ---- a bucket -------------------------------------------------------------
+
+/// How many objects are in flight at once.
+const TRANSFERS: usize = 16;
+/// Files up to this size go up in one request; larger ones in parts of it.
+const PART: usize = 8 * 1024 * 1024;
+
+pub struct S3 {
+    store: AmazonS3,
+    prefix: String,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl S3 {
+    /// `url` is `s3://bucket/prefix`. Credentials, region and endpoint come
+    /// from the usual `AWS_*` environment variables.
+    pub fn new(url: &str) -> Result<Self> {
+        let rest = url.strip_prefix("s3://").context("expected s3://bucket/prefix")?;
+        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        if bucket.is_empty() {
+            bail!("expected s3://bucket/prefix");
+        }
+        let prefix = match prefix.trim_matches('/') {
+            "" => String::new(),
+            p => format!("{p}/"),
+        };
+        let store = AmazonS3Builder::from_env().with_bucket_name(bucket).build()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            store,
+            prefix,
+            runtime,
+        })
+    }
+
+    fn key(&self, key: &str) -> Result<Key> {
+        Ok(Key::parse(format!("{}{key}", self.prefix))?)
+    }
+}
+
+async fn upload_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let size = file.metadata().await?.len() as usize;
+    if size <= PART {
+        let mut bytes = Vec::with_capacity(size);
+        file.read_to_end(&mut bytes).await?;
+        store.put(&key, bytes.into()).await?;
+        return Ok(());
+    }
+    let mut upload = WriteMultipart::new_with_chunk_size(store.put_multipart(&key).await?, PART);
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        upload.wait_for_capacity(4).await?;
+        upload.write(&buffer[..n]);
+    }
+    upload.finish().await?;
+    Ok(())
+}
+
+async fn download_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
+    let mut body = store.get(&key).await?.into_stream();
+    let mut file = tokio::fs::File::create(path).await?;
+    while let Some(chunk) = body.try_next().await? {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+impl Objects for S3 {
+    fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let full = format!("{}{prefix}", self.prefix);
+        let at = Key::parse(full.trim_end_matches('/'))?;
+        let strip = self.prefix.len();
+        self.runtime.block_on(async {
+            let metas: Vec<_> = self.store.list(Some(&at)).try_collect().await?;
+            Ok(metas
+                .into_iter()
+                .map(|m| m.location.as_ref()[strip..].to_string())
+                .collect())
+        })
+    }
+
+    fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        let key = self.key(key)?;
+        self.runtime.block_on(async {
+            match self.store.get(&key).await {
+                Ok(found) => Ok(Some(found.bytes().await?.to_vec())),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        let key = self.key(key)?;
+        self.runtime.block_on(async {
+            self.store.put(&key, bytes.into()).await?;
+            Ok(())
+        })
+    }
+
+    fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
+        let store = &self.store;
+        let jobs: Vec<_> = files
+            .iter()
+            .map(|(key, path)| Ok((self.key(key)?, path)))
+            .collect::<Result<_>>()?;
+        self.runtime.block_on(
+            stream::iter(jobs)
+                .map(|(key, path)| async move {
+                    upload_one(store, key, path)
+                        .await
+                        .with_context(|| format!("uploading {}", path.display()))
+                })
+                .buffer_unordered(TRANSFERS)
+                .try_collect::<()>(),
+        )
+    }
+
+    fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
+        let store = &self.store;
+        let jobs: Vec<_> = files
+            .iter()
+            .map(|(key, path)| Ok((self.key(key)?, path, key)))
+            .collect::<Result<_>>()?;
+        self.runtime.block_on(
+            stream::iter(jobs)
+                .map(|(key, path, name)| async move {
+                    download_one(store, key, path)
+                        .await
+                        .with_context(|| format!("fetching {name}"))
+                })
+                .buffer_unordered(TRANSFERS)
+                .try_collect::<()>(),
+        )
+    }
+}

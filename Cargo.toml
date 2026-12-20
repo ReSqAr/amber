@@ -3,6 +3,9 @@ name = "amber"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["next"]
+
 [features]
 default = []
 __kv-drop-dev-assert = []

@@ -1,0 +1,410 @@
+use amber_next::model::{Entry, Event, RelPath};
+use amber_next::remote::{self, Remote, Spec};
+use amber_next::repo::Repo;
+use amber_next::scan::{Mode, State, scan};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+fn init(name: &str) -> (TempDir, Repo) {
+    let dir = TempDir::new().unwrap();
+    let repo = Repo::init(dir.path(), name).unwrap();
+    (dir, repo)
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // A file amber took in is read-only; writing a new version means
+    // replacing it, as an editor would.
+    let _ = fs::remove_file(&path);
+    fs::write(path, content).unwrap();
+}
+
+fn add(repo: &Repo) -> u64 {
+    let mut added = 0;
+    scan(repo, Mode::Add, &mut |item| {
+        added += u64::from(item.added);
+        Ok(())
+    })
+    .unwrap();
+    added
+}
+
+fn status(repo: &Repo) -> BTreeMap<String, State> {
+    let mut states = BTreeMap::new();
+    scan(repo, Mode::Status, &mut |item| {
+        states.insert(String::from_utf8(item.path).unwrap(), item.state);
+        Ok(())
+    })
+    .unwrap();
+    states
+}
+
+/// The tracked files and their content, read from disk.
+fn tree(repo: &Repo) -> BTreeMap<String, String> {
+    status(repo)
+        .into_iter()
+        .filter(|(_, s)| *s == State::Ok)
+        .map(|(p, _)| {
+            let content = fs::read_to_string(repo.root().join(&p)).unwrap();
+            (p, content)
+        })
+        .collect()
+}
+
+/// What the repository says each path is, tombstones left out.
+fn files(repo: &Repo) -> BTreeMap<RelPath, String> {
+    repo.store
+        .files(b"")
+        .map(Result::unwrap)
+        .filter_map(|(p, s)| s.blob.map(|b| (p, b.to_string())))
+        .collect()
+}
+
+fn rm(repo: &Repo, path: &str) {
+    fs::remove_file(repo.root().join(path)).unwrap();
+    let event = Event::File {
+        path: path.as_bytes().to_vec(),
+        blob: None,
+    };
+    repo.store.append(vec![event], &[]).unwrap();
+}
+
+fn serve_command(dir: &TempDir) -> Spec {
+    Spec::Command(format!(
+        "{} serve '{}'",
+        env!("CARGO_BIN_EXE_amber-next"),
+        dir.path().display()
+    ))
+}
+
+#[test]
+fn add_then_status_is_clean_and_hashes_nothing_twice() {
+    let (dir, repo) = init("a");
+    write(dir.path(), "one.txt", "one");
+    write(dir.path(), "sub/two.txt", "two");
+    write(dir.path(), "sub/copy-of-one.txt", "one");
+
+    assert_eq!(status(&repo)["one.txt"], State::New);
+    assert_eq!(add(&repo), 3);
+    assert_eq!(add(&repo), 0);
+
+    let states = status(&repo);
+    assert_eq!(states.len(), 3);
+    assert!(states.values().all(|s| *s == State::Ok));
+
+    // Files with the same content share one blob.
+    let blobs: std::collections::HashSet<_> = files(&repo).into_values().collect();
+    assert_eq!(blobs.len(), 2);
+
+    // Taken in means read-only.
+    let meta = fs::metadata(dir.path().join("one.txt")).unwrap();
+    assert!(meta.permissions().readonly());
+}
+
+#[test]
+fn status_tells_the_users_edit_from_a_missing_file() {
+    let (dir, repo) = init("a");
+    write(dir.path(), "kept.txt", "kept");
+    write(dir.path(), "edited.txt", "before");
+    write(dir.path(), "deleted.txt", "deleted");
+    add(&repo);
+
+    write(dir.path(), "edited.txt", "after - and longer");
+    fs::remove_file(dir.path().join("deleted.txt")).unwrap();
+    write(dir.path(), "untracked.txt", "new");
+
+    let states = status(&repo);
+    assert_eq!(states["kept.txt"], State::Ok);
+    assert_eq!(states["edited.txt"], State::Modified);
+    assert_eq!(states["deleted.txt"], State::Missing { available: true });
+    assert_eq!(states["untracked.txt"], State::New);
+
+    // Materialising brings back what is missing and leaves the edit alone.
+    remote::materialise(&repo).unwrap();
+    let states = status(&repo);
+    assert_eq!(states["deleted.txt"], State::Ok);
+    assert_eq!(states["edited.txt"], State::Modified);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("edited.txt")).unwrap(),
+        "after - and longer"
+    );
+}
+
+#[test]
+fn a_name_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let (dir, repo) = init("a");
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    fs::write(dir.path().join(name), "latin-1").unwrap();
+    assert_eq!(add(&repo), 1);
+    assert!(files(&repo).contains_key(&b"caf\xe9.txt".to_vec()));
+
+    let (other_dir, other) = init("b");
+    let mut remote = other;
+    remote::push(&repo, &mut remote, &[]).unwrap();
+    remote::materialise(&remote).unwrap();
+    assert_eq!(
+        fs::read(other_dir.path().join(name)).unwrap(),
+        b"latin-1".to_vec()
+    );
+}
+
+fn push_pull_roundtrip(connect: impl Fn(&TempDir) -> Box<dyn Remote>) {
+    let (a_dir, a) = init("a");
+    let (b_dir, b) = init("b");
+    drop(b);
+    write(a_dir.path(), "one.txt", "one");
+    write(a_dir.path(), "dir/two.txt", "two");
+    write(a_dir.path(), "dir/three.txt", "three");
+    write(a_dir.path(), "dir-other/four.txt", "four");
+    add(&a);
+
+    // Only what is under `dir` - not `dir-other`, which merely starts alike.
+    let mut remote = connect(&b_dir);
+    let only = [b"dir".to_vec()];
+    assert_eq!(remote::push(&a, remote.as_mut(), &only).unwrap(), 2);
+    assert_eq!(remote::push(&a, remote.as_mut(), &only).unwrap(), 0);
+    assert_eq!(remote::push(&a, remote.as_mut(), &[]).unwrap(), 2);
+    drop(remote);
+
+    let b = Repo::open(b_dir.path()).unwrap();
+    assert_eq!(files(&a), files(&b));
+    assert!(tree(&b).is_empty());
+    remote::materialise(&b).unwrap();
+    assert_eq!(tree(&a), tree(&b));
+
+    // And back: b adds a file, a pulls it.
+    write(b_dir.path(), "from-b.txt", "from b");
+    add(&b);
+    drop(b);
+    let mut remote = connect(&b_dir);
+    assert_eq!(remote::pull(&a, remote.as_mut(), &[]).unwrap(), 1);
+    assert_eq!(
+        fs::read_to_string(a_dir.path().join("from-b.txt")).unwrap(),
+        "from b"
+    );
+    assert_eq!(status(&a)["from-b.txt"], State::Ok);
+}
+
+#[test]
+fn push_and_pull_with_a_repository_on_this_machine() {
+    push_pull_roundtrip(|dir| Box::new(Repo::open(dir.path()).unwrap()));
+}
+
+#[test]
+fn push_and_pull_over_a_pipe() {
+    push_pull_roundtrip(|dir| remote::connect(&serve_command(dir)).unwrap());
+}
+
+#[test]
+fn a_blob_that_is_not_what_it_claims_is_refused() {
+    let (a_dir, a) = init("a");
+    let (b_dir, b) = init("b");
+    drop(b);
+    write(a_dir.path(), "one.txt", "one");
+    write(a_dir.path(), "two.txt", "two");
+    add(&a);
+
+    // Corrupt one blob behind amber's back, keeping its size.
+    let blob = a.store.files(b"one.txt").next().unwrap().unwrap().1.blob;
+    let blob_path = a.blob_path(&blob.unwrap());
+    let mut permissions = fs::metadata(&blob_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&blob_path, permissions).unwrap();
+    fs::write(&blob_path, "eno").unwrap();
+
+    let mut remote = remote::connect(&serve_command(&b_dir)).unwrap();
+    let error = remote::push(&a, remote.as_mut(), &[]).unwrap_err();
+    assert!(format!("{error:#}").contains("failed to be verified"), "{error:#}");
+    drop(remote);
+
+    // The good blob arrived and is recorded; the bad one is neither.
+    let b = Repo::open(b_dir.path()).unwrap();
+    let mut remote = Repo::open(b_dir.path());
+    assert!(remote.is_err(), "a repository is opened once at a time");
+    remote = Ok(b);
+    let b = remote.unwrap();
+    remote::materialise(&b).unwrap();
+    let states = status(&b);
+    assert_eq!(states["two.txt"], State::Ok);
+    assert_eq!(states["one.txt"], State::Missing { available: false });
+}
+
+#[test]
+fn a_newer_version_replaces_the_old_one_but_never_an_edit() {
+    let (a_dir, a) = init("a");
+    let (b_dir, b) = init("b");
+    write(a_dir.path(), "safe.txt", "v1");
+    write(a_dir.path(), "edited.txt", "v1 of edited");
+    add(&a);
+    let mut b = b;
+    remote::push(&a, &mut b, &[]).unwrap();
+    remote::materialise(&b).unwrap();
+
+    // a moves both files on; b edits one of them in the meantime.
+    for path in ["safe.txt", "edited.txt"] {
+        rm(&a, path);
+        write(a_dir.path(), path, &format!("v2 of {path}"));
+    }
+    add(&a);
+    write(b_dir.path(), "edited.txt", "b's own work");
+
+    remote::push(&a, &mut b, &[]).unwrap();
+    remote::materialise(&b).unwrap();
+    assert_eq!(
+        fs::read_to_string(b_dir.path().join("safe.txt")).unwrap(),
+        "v2 of safe.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(b_dir.path().join("edited.txt")).unwrap(),
+        "b's own work"
+    );
+    assert_eq!(status(&b)["edited.txt"], State::Modified);
+}
+
+#[test]
+fn a_removal_elsewhere_removes_the_file_here() {
+    let (a_dir, a) = init("a");
+    let (b_dir, mut b) = init("b");
+    write(a_dir.path(), "gone.txt", "gone");
+    write(a_dir.path(), "stays.txt", "stays");
+    add(&a);
+    remote::push(&a, &mut b, &[]).unwrap();
+    remote::materialise(&b).unwrap();
+    assert!(b_dir.path().join("gone.txt").exists());
+
+    rm(&a, "gone.txt");
+    remote::sync(&a, &mut b).unwrap();
+    remote::materialise(&b).unwrap();
+    assert!(!b_dir.path().join("gone.txt").exists());
+    assert!(b_dir.path().join("stays.txt").exists());
+}
+
+/// The case that needs tombstones: `a` adds a file, `b` independently adds
+/// and then removes a file of the same name. Whoever hears from `b` first has
+/// nothing left to compare `a`'s older write against - unless the removal is
+/// remembered.
+#[test]
+fn repositories_converge_whatever_order_they_hear_things_in() {
+    let (a_dir, a) = init("a");
+    let (b_dir, b) = init("b");
+    let (_c_dir, c) = init("c");
+    let (_d_dir, mut d) = init("d");
+    let (mut a, mut b) = (a, b);
+
+    write(a_dir.path(), "f.txt", "a's");
+    add(&a);
+    write(b_dir.path(), "f.txt", "b's");
+    add(&b);
+    rm(&b, "f.txt");
+
+    remote::sync(&c, &mut b).unwrap();
+    remote::sync(&c, &mut a).unwrap();
+    remote::sync(&d, &mut a).unwrap();
+    remote::sync(&d, &mut b).unwrap();
+
+    assert_eq!(files(&c), files(&d));
+    assert!(files(&c).is_empty(), "the removal is the latest write");
+
+    // Once they have met, they hold exactly the same history.
+    remote::sync(&c, &mut d).unwrap();
+    assert_eq!(c.store.version_vector(), d.store.version_vector());
+    assert!(files(&d).is_empty());
+}
+
+#[test]
+fn equal_clocks_are_settled_the_same_way_everywhere() {
+    let (_x_dir, x) = init("x");
+    let (_y_dir, y) = init("y");
+    let one = amber_next::model::RepoId([1; 16]);
+    let two = amber_next::model::RepoId([2; 16]);
+    let blob = |n: u8| Some(amber_next::model::BlobId([n; 32]));
+    let entry = |origin, n| Entry {
+        origin,
+        seq: 1,
+        hlc: 42,
+        event: Event::File {
+            path: b"f".to_vec(),
+            blob: blob(n),
+        },
+    };
+
+    x.store.apply(&[entry(one, 1)]).unwrap();
+    x.store.apply(&[entry(two, 2)]).unwrap();
+    y.store.apply(&[entry(two, 2)]).unwrap();
+    y.store.apply(&[entry(one, 1)]).unwrap();
+    assert_eq!(files(&x), files(&y));
+
+    // Hearing the same thing again changes nothing; skipping ahead is refused.
+    assert_eq!(x.store.apply(&[entry(one, 1)]).unwrap(), 0);
+    let mut ahead = entry(one, 3);
+    ahead.seq = 3;
+    assert!(x.store.apply(&[ahead]).is_err());
+}
+
+#[test]
+fn history_travels_through_a_repository_in_between() {
+    let (a_dir, a) = init("a");
+    let (_b_dir, mut b) = init("b");
+    let (c_dir, c) = init("c");
+    write(a_dir.path(), "one.txt", "one");
+    add(&a);
+
+    // a -> b, then b -> c: c never talks to a.
+    remote::push(&a, &mut b, &[]).unwrap();
+    remote::pull(&c, &mut b, &[]).unwrap();
+    assert_eq!(
+        fs::read_to_string(c_dir.path().join("one.txt")).unwrap(),
+        "one"
+    );
+
+    // And everyone learns that c has it now.
+    remote::sync(&a, &mut b).unwrap();
+    let blob = a.store.files(b"").next().unwrap().unwrap().1.blob.unwrap();
+    assert_eq!(a.store.holders(&blob).unwrap().len(), 3);
+}
+
+/// A store has no amber at the other end - just objects. Two repositories
+/// that never meet exchange files and history through one.
+#[test]
+fn two_repositories_meet_through_a_store() {
+    let (a_dir, a) = init("a");
+    let (c_dir, c) = init("c");
+    let store_dir = TempDir::new().unwrap();
+    let spec = Spec::Dir(store_dir.path().join("store").display().to_string());
+
+    write(a_dir.path(), "one.txt", "one");
+    write(a_dir.path(), "dir/two.txt", "two");
+    add(&a);
+
+    let mut store = remote::connect(&spec).unwrap();
+    assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 2);
+    assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 0);
+    drop(store);
+
+    // A fresh connection reads everything back from the objects alone.
+    let mut store = remote::connect(&spec).unwrap();
+    assert_eq!(remote::pull(&c, store.as_mut(), &[]).unwrap(), 2);
+    assert_eq!(tree(&a), tree(&c));
+
+    // c removes a file and adds one; a hears of both through the store.
+    rm(&c, "one.txt");
+    write(c_dir.path(), "three.txt", "three");
+    add(&c);
+    remote::push(&c, store.as_mut(), &[]).unwrap();
+    drop(store);
+
+    let mut store = remote::connect(&spec).unwrap();
+    assert_eq!(remote::pull(&a, store.as_mut(), &[]).unwrap(), 1);
+    assert_eq!(tree(&a), tree(&c));
+    assert!(!a_dir.path().join("one.txt").exists());
+
+    // Everyone knows the store by the same id and that it holds all three.
+    let id = store.info().unwrap().id;
+    let blob = a.store.files(b"three.txt").next().unwrap().unwrap().1.blob;
+    assert!(a.store.holders(&blob.unwrap()).unwrap().contains(&id));
+}
