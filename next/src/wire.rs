@@ -33,11 +33,16 @@ enum Request {
     EventsSince(VersionVector),
     Apply(Vec<Entry>),
     /// Followed by `size` bytes.
-    PutBlob { blob: BlobId, size: u64 },
+    PutBlob {
+        blob: BlobId,
+        size: u64,
+    },
     /// Records the blobs put since the last one.
     PutBlobsEnd,
     /// Answered with `Blob` and that many bytes.
-    GetBlob { blob: BlobId },
+    GetBlob {
+        blob: BlobId,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -268,10 +273,11 @@ pub fn serve(mut repo: Repo, rx: impl Read, tx: impl Write) -> Result<()> {
                 Err(e) => answer(Err(e)),
             },
             Request::VersionVector => Response::VersionVector(repo.store.version_vector()),
-            Request::EventsSince(theirs) => answer(repo.store.events_since(
-                &theirs,
-                &mut |entries| write_message(&mut tx, &Response::Events(entries)),
-            )),
+            Request::EventsSince(theirs) => {
+                answer(repo.store.events_since(&theirs, &mut |entries| {
+                    write_message(&mut tx, &Response::Events(entries))
+                }))
+            }
             Request::Apply(entries) => answer(repo.apply(entries)),
             Request::PutBlob { blob, size } => {
                 let result = read_blob(&repo, &blob, size, &mut rx);

@@ -131,6 +131,9 @@ pub fn sync(local: &Repo, remote: &mut dyn Remote) -> Result<()> {
     })
 }
 
+/// Blobs and their sizes.
+type Blobs = [(BlobId, u64)];
+
 /// Whether `path` is `prefix` or lies under it.
 fn under(path: &[u8], prefix: &[u8]) -> bool {
     prefix.is_empty()
@@ -146,7 +149,7 @@ fn transferable(
     source: &crate::model::RepoId,
     destination: &crate::model::RepoId,
     paths: &[RelPath],
-    each: &mut dyn FnMut(&[(BlobId, u64)]) -> Result<()>,
+    each: &mut dyn FnMut(&Blobs) -> Result<()>,
 ) -> Result<u64> {
     let all = [RelPath::new()];
     let paths = if paths.is_empty() { &all[..] } else { paths };

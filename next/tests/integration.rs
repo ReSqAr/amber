@@ -140,7 +140,7 @@ fn a_name_need_not_be_utf8() {
     let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
     fs::write(dir.path().join(name), "latin-1").unwrap();
     assert_eq!(add(&repo), 1);
-    assert!(files(&repo).contains_key(&b"caf\xe9.txt".to_vec()));
+    assert!(files(&repo).contains_key(b"caf\xe9.txt".as_slice()));
 
     let (other_dir, other) = init("b");
     let mut remote = other;
@@ -219,7 +219,10 @@ fn a_blob_that_is_not_what_it_claims_is_refused() {
 
     let mut remote = remote::connect(&serve_command(&b_dir)).unwrap();
     let error = remote::push(&a, remote.as_mut(), &[]).unwrap_err();
-    assert!(format!("{error:#}").contains("failed to be verified"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("failed to be verified"),
+        "{error:#}"
+    );
     drop(remote);
 
     // The good blob arrived and is recorded; the bad one is neither.

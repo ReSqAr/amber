@@ -319,9 +319,10 @@ impl Store {
                 enc(&(e.hlc, &e.event))?,
             );
             let (file, blob) = match &e.event {
-                Event::Add { path, blob, size } => {
-                    (Some((path, Some(*blob))), Some((e.origin, *blob, *size, true)))
-                }
+                Event::Add { path, blob, size } => (
+                    Some((path, Some(*blob))),
+                    Some((e.origin, *blob, *size, true)),
+                ),
                 Event::File { path, blob } => (Some((path, *blob)), None),
                 Event::Blob {
                     repo,

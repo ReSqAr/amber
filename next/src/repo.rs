@@ -34,10 +34,7 @@ pub fn display(bytes: &[u8]) -> std::path::Display<'_> {
 
 /// A file's size and modification time, as [`Seen`] records them.
 pub fn stat(meta: &fs::Metadata) -> (u64, i64) {
-    (
-        meta.len(),
-        meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
-    )
+    (meta.len(), meta.mtime() * 1_000_000_000 + meta.mtime_nsec())
 }
 
 pub fn hash_file(path: &Path) -> Result<(BlobId, u64)> {

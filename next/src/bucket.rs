@@ -166,7 +166,10 @@ impl Remote for Bucket {
             }
         }
         for (key, have) in wanted {
-            let bytes = self.objects.get(&key)?.with_context(|| format!("{key} is gone"))?;
+            let bytes = self
+                .objects
+                .get(&key)?
+                .with_context(|| format!("{key} is gone"))?;
             let entries: Vec<Entry> = postcard::from_bytes(&bytes)?;
             let fresh: Vec<Entry> = entries.into_iter().filter(|e| e.seq > have).collect();
             for chunk in fresh.chunks(CHUNK) {

@@ -456,7 +456,8 @@ pub fn scan(repo: &Repo, mode: Mode, on_item: &mut dyn FnMut(Item) -> Result<()>
         // stops the stages upstream.
         let collected = collect(repo, done_rx, on_item);
 
-        let join = |r: thread::Result<Result<()>>| r.map_err(|_| anyhow!("a scan stage panicked"))?;
+        let join =
+            |r: thread::Result<Result<()>>| r.map_err(|_| anyhow!("a scan stage panicked"))?;
         let on_disk = classifier
             .join()
             .map_err(|_| anyhow!("a scan stage panicked"))?;

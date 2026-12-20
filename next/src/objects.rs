@@ -117,7 +117,9 @@ impl S3 {
     /// `url` is `s3://bucket/prefix`. Credentials, region and endpoint come
     /// from the usual `AWS_*` environment variables.
     pub fn new(url: &str) -> Result<Self> {
-        let rest = url.strip_prefix("s3://").context("expected s3://bucket/prefix")?;
+        let rest = url
+            .strip_prefix("s3://")
+            .context("expected s3://bucket/prefix")?;
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
         if bucket.is_empty() {
             bail!("expected s3://bucket/prefix");
@@ -126,7 +128,9 @@ impl S3 {
             "" => String::new(),
             p => format!("{p}/"),
         };
-        let store = AmazonS3Builder::from_env().with_bucket_name(bucket).build()?;
+        let store = AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            .build()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

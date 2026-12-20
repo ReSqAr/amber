@@ -41,15 +41,9 @@ enum Cmd {
     /// Exchange history with a remote and bring the tree up to date.
     Sync { remote: Option<String> },
     /// Send a remote the files it lacks.
-    Push {
-        remote: String,
-        paths: Vec<PathBuf>,
-    },
+    Push { remote: String, paths: Vec<PathBuf> },
     /// Fetch the files this repository lacks from a remote.
-    Pull {
-        remote: String,
-        paths: Vec<PathBuf>,
-    },
+    Pull { remote: String, paths: Vec<PathBuf> },
     Remote {
         #[command(subcommand)]
         command: RemoteCmd,
@@ -155,7 +149,12 @@ fn main() -> Result<()> {
                             .iter()
                             .map(|r| names.get(r).cloned().unwrap_or_else(|| r.to_string()))
                             .collect();
-                        writeln!(out, "missing {} (exists in: {})", display(path), holders.join(", "))?;
+                        writeln!(
+                            out,
+                            "missing {} (exists in: {})",
+                            display(path),
+                            holders.join(", ")
+                        )?;
                     }
                 }
             }
@@ -175,10 +174,15 @@ fn main() -> Result<()> {
                     let rest = &path[prefix.len()..];
                     if state.blob.is_some() && (rest.is_empty() || rest[0] == b'/') {
                         match std::fs::remove_file(repo.abs(&path)) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                return Err(e.into());
+                            }
                             _ => {}
                         }
-                        events.push(Event::File { path: path.clone(), blob: None });
+                        events.push(Event::File {
+                            path: path.clone(),
+                            blob: None,
+                        });
                         gone.push(path);
                     }
                 }
@@ -198,23 +202,54 @@ fn main() -> Result<()> {
                 writeln!(out, "synchronised with {name} in {:.2?}", start.elapsed())?;
             }
             let changed = remote::materialise(&repo)?;
-            writeln!(out, "materialised {changed} files in {:.2?}", start.elapsed())?;
+            writeln!(
+                out,
+                "materialised {changed} files in {:.2?}",
+                start.elapsed()
+            )?;
         }
-        Cmd::Push { remote: name, paths } => {
+        Cmd::Push {
+            remote: name,
+            paths,
+        } => {
             let repo = Repo::find(&cwd)?;
-            let paths = paths.iter().map(|p| repo.rel(&cwd, p)).collect::<Result<Vec<_>>>()?;
+            let paths = paths
+                .iter()
+                .map(|p| repo.rel(&cwd, p))
+                .collect::<Result<Vec<_>>>()?;
             let mut remote = connect(&repo, &name)?;
             let count = remote::push(&repo, remote.as_mut(), &paths)?;
-            writeln!(out, "pushed {count} blobs via {name} in {:.2?}", start.elapsed())?;
+            writeln!(
+                out,
+                "pushed {count} blobs via {name} in {:.2?}",
+                start.elapsed()
+            )?;
         }
-        Cmd::Pull { remote: name, paths } => {
+        Cmd::Pull {
+            remote: name,
+            paths,
+        } => {
             let repo = Repo::find(&cwd)?;
-            let paths = paths.iter().map(|p| repo.rel(&cwd, p)).collect::<Result<Vec<_>>>()?;
+            let paths = paths
+                .iter()
+                .map(|p| repo.rel(&cwd, p))
+                .collect::<Result<Vec<_>>>()?;
             let mut remote = connect(&repo, &name)?;
             let count = remote::pull(&repo, remote.as_mut(), &paths)?;
-            writeln!(out, "pulled {count} blobs via {name} in {:.2?}", start.elapsed())?;
+            writeln!(
+                out,
+                "pulled {count} blobs via {name} in {:.2?}",
+                start.elapsed()
+            )?;
         }
-        Cmd::Remote { command: RemoteCmd::Add { name, kind, parameter } } => {
+        Cmd::Remote {
+            command:
+                RemoteCmd::Add {
+                    name,
+                    kind,
+                    parameter,
+                },
+        } => {
             let repo = Repo::find(&cwd)?;
             let spec = match kind.as_str() {
                 "local" => Spec::Local(parameter),
@@ -234,7 +269,9 @@ fn main() -> Result<()> {
             repo.store.put_remote(&name, &spec)?;
             writeln!(out, "added remote {name}: repository {}", info.name)?;
         }
-        Cmd::Remote { command: RemoteCmd::List } => {
+        Cmd::Remote {
+            command: RemoteCmd::List,
+        } => {
             let repo = Repo::find(&cwd)?;
             for (name, spec) in repo.store.remotes::<Spec>()? {
                 writeln!(out, "{name}: {spec:?}")?;
