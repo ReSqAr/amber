@@ -415,10 +415,7 @@ pub fn serve(blobs: &Blobs, mut repo: Option<Repo>, rx: impl Read, tx: impl Writ
                 answer(repo.store.append(present(repo.id(), &wanted), &[]))
             }
             (Request::Fsck, Some(repo)) => match crate::ops::fsck(repo) {
-                Ok((checked, lost)) => Response::Checked {
-                    checked,
-                    lost: lost.len() as u64,
-                },
+                Ok((checked, lost)) => Response::Checked { checked, lost },
                 Err(e) => answer(Err(e)),
             },
         };

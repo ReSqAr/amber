@@ -14,7 +14,6 @@ use crate::store::CHUNK;
 use crate::ui::Unit;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 /// How many blobs are in flight at once.
 pub const TRANSFERS: usize = 8;
@@ -144,8 +143,7 @@ impl Remote for Repo {
     }
 
     fn verify(&mut self, _local: &Repo) -> Result<(u64, u64)> {
-        let (checked, lost) = crate::ops::fsck(self)?;
-        Ok((checked, lost.len() as u64))
+        crate::ops::fsck(self)
     }
 }
 
@@ -189,23 +187,37 @@ fn transferable(
 ) -> Result<u64> {
     let all = [RelPath::new()];
     let paths = if paths.is_empty() { &all[..] } else { paths };
+    // A blob several files share goes with one of them: the first of its
+    // files that is selected at all, at the first selection that covers it.
+    // That is decided per file from the records, so nothing has to be kept
+    // about the blobs that went before.
+    let covering = |path: &[u8]| paths.iter().position(|prefix| under(path, prefix));
+    let leads = |blob: &BlobId, path: &[u8], selection: usize| -> Result<bool> {
+        for sharing in local.store.refs(blob) {
+            let sharing = sharing?;
+            if let Some(first) = covering(&sharing) {
+                return Ok(sharing == path && first == selection);
+            }
+        }
+        Ok(false)
+    };
 
-    let mut offered: HashSet<BlobId> = HashSet::new();
     let mut count = 0;
-    let mut pending: Vec<(BlobId, RelPath)> = Vec::new();
-    let mut flush = |pending: &mut Vec<(BlobId, RelPath)>| -> Result<()> {
-        let blobs: Vec<BlobId> = pending.iter().map(|(b, _)| *b).collect();
+    let mut pending: Vec<(BlobId, RelPath, usize)> = Vec::new();
+    let mut flush = |pending: &mut Vec<(BlobId, RelPath, usize)>| -> Result<()> {
+        let blobs: Vec<BlobId> = pending.iter().map(|(b, _, _)| *b).collect();
         let at_source = local.store.held(source, &blobs)?;
         let at_destination = local.store.held(destination, &blobs)?;
-        let chunk: Vec<Wanted> = pending
-            .drain(..)
-            .zip(at_source)
-            .zip(at_destination)
-            .filter_map(|(((blob, path), src), dst)| match (src, dst) {
-                (Some(size), None) => Some(Wanted { blob, size, path }),
-                _ => None,
-            })
-            .collect();
+        let mut chunk = Vec::new();
+        for (((blob, path, selection), src), dst) in
+            pending.drain(..).zip(at_source).zip(at_destination)
+        {
+            if let (Some(size), None) = (src, dst)
+                && leads(&blob, &path, selection)?
+            {
+                chunk.push(Wanted { blob, size, path });
+            }
+        }
         count += chunk.len() as u64;
         if chunk.is_empty() {
             return Ok(());
@@ -219,7 +231,7 @@ fn transferable(
         each(&chunk)
     };
 
-    for prefix in paths {
+    for (selection, prefix) in paths.iter().enumerate() {
         for file in local.store.files(prefix) {
             let (path, state) = file?;
             if !path.starts_with(prefix) {
@@ -227,9 +239,8 @@ fn transferable(
             }
             if let Some(blob) = state.blob
                 && under(&path, prefix)
-                && offered.insert(blob)
             {
-                pending.push((blob, path));
+                pending.push((blob, path, selection));
                 if pending.len() >= CHUNK {
                     flush(&mut pending)?;
                 }
@@ -275,27 +286,45 @@ pub fn pull(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<
 /// Files the user changed are left alone. Returns how many files changed.
 pub fn materialise(repo: &Repo) -> Result<u64> {
     let me = repo.id();
-    let mut wanted: Vec<(RelPath, Option<BlobId>)> = Vec::new();
+    // What there is to do is noted in the database's working space while
+    // the tree is looked through, and done afterwards.
+    let note = |path: &[u8], target: Option<BlobId>| {
+        let target = target.map(|blob| blob.0.to_vec()).unwrap_or_default();
+        ([b"m", path].concat(), target)
+    };
+    repo.store.scratch_clear()?;
+    let mut notes = Vec::new();
+    let mut wanted = 0u64;
     repo.ui.phase("scanning", Unit::Bytes);
     scan(repo, Mode::Status, &mut |item| {
         match (item.state, item.target) {
             (State::Missing { available: true }, target) | (State::Outdated, target) => {
-                wanted.push((item.path, target));
+                wanted += 1;
+                notes.push(note(&item.path, target));
+                if notes.len() >= CHUNK {
+                    repo.store.scratch_put(&std::mem::take(&mut notes))?;
+                }
             }
             _ => {}
         }
         Ok(())
     })?;
+    repo.store.scratch_put(&notes)?;
+    drop(notes);
 
     repo.ui.phase("materialising", Unit::Files);
-    repo.ui.grow(wanted.len() as u64);
+    repo.ui.grow(wanted);
     let mut changed = 0;
-    for chunk in wanted.chunks(CHUNK) {
+    repo.store.scratch_scan(b"m", &mut |chunk| {
+        let chunk: Vec<(RelPath, Option<BlobId>)> = chunk
+            .into_iter()
+            .map(|(path, target)| (path, target[..].try_into().ok().map(BlobId)))
+            .collect();
         let targets: Vec<BlobId> = chunk.iter().filter_map(|(_, t)| *t).collect();
         let mut held = repo.store.held(&me, &targets)?.into_iter();
         let mut placed = Vec::new();
         let mut removed = Vec::new();
-        for (path, target) in chunk {
+        for (path, target) in &chunk {
             match target {
                 Some(blob) if held.next().flatten().is_some() => {
                     placed.push((path.clone(), repo.materialise(blob, path)?));
@@ -313,8 +342,9 @@ pub fn materialise(repo: &Repo) -> Result<u64> {
         }
         changed += (placed.len() + removed.len()) as u64;
         repo.store.put_seen(&placed)?;
-        repo.store.forget_seen(&removed)?;
-    }
+        repo.store.forget_seen(&removed)
+    })?;
+    repo.store.scratch_clear()?;
     repo.ui.done();
     Ok(changed)
 }

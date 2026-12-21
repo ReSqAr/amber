@@ -14,9 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub type Listing<'a> = dyn FnMut(Vec<(String, u64)>) -> Result<()> + 'a;
+
+const LIST_BATCH: usize = 1000;
+
 pub trait Objects {
-    /// The keys under `prefix`, and the size of each object.
-    fn list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>>;
+    /// The keys under `prefix`, and the size of each object, a batch at a
+    /// time: a bucket can hold more names than should be kept in memory.
+    fn list(&mut self, prefix: &str, each: &mut Listing) -> Result<()>;
     fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>>;
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()>;
     /// Stores each file under its key - several at once where that helps.
@@ -58,7 +63,7 @@ impl Dir {
 }
 
 impl Objects for Dir {
-    fn list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>> {
+    fn list(&mut self, prefix: &str, each: &mut Listing) -> Result<()> {
         let mut keys = Vec::new();
         let mut dirs = vec![self.root.join(prefix)];
         while let Some(dir) = dirs.pop() {
@@ -76,10 +81,13 @@ impl Objects for Dir {
                     && !key.starts_with(INCOMING)
                 {
                     keys.push((key.to_string(), entry.metadata()?.len()));
+                    if keys.len() >= LIST_BATCH {
+                        each(std::mem::take(&mut keys))?;
+                    }
                 }
             }
         }
-        Ok(keys)
+        each(keys)
     }
 
     fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -196,7 +204,7 @@ async fn download_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
 }
 
 impl Objects for S3 {
-    fn list(&mut self, prefix: &str) -> Result<Vec<(String, u64)>> {
+    fn list(&mut self, prefix: &str, each: &mut Listing) -> Result<()> {
         let full = format!("{}{prefix}", self.prefix);
         let at = match full.trim_end_matches('/') {
             "" => None,
@@ -204,11 +212,17 @@ impl Objects for S3 {
         };
         let strip = self.prefix.len();
         self.runtime.block_on(async {
-            let metas: Vec<_> = self.store.list(at.as_ref()).try_collect().await?;
-            Ok(metas
-                .into_iter()
-                .map(|m| (m.location.as_ref()[strip..].to_string(), m.size))
-                .collect())
+            let mut found = self.store.list(at.as_ref()).try_chunks(LIST_BATCH);
+            while let Some(metas) = found.next().await {
+                let metas = metas.map_err(|e| e.1)?;
+                each(
+                    metas
+                        .into_iter()
+                        .map(|m| (m.location.as_ref()[strip..].to_string(), m.size))
+                        .collect(),
+                )?;
+            }
+            Ok(())
         })
     }
 

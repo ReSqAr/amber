@@ -21,6 +21,9 @@ pub struct Ui {
     visible: bool,
     bar: RwLock<ProgressBar>,
     log: Mutex<Option<BufWriter<File>>>,
+    /// Where output lines go. Nowhere, for a silent one: the far end of a
+    /// connection speaks its protocol on stdout.
+    out: Mutex<Option<BufWriter<std::io::Stdout>>>,
 }
 
 impl Default for Ui {
@@ -37,6 +40,7 @@ impl Ui {
             visible: false,
             bar: RwLock::new(ProgressBar::hidden()),
             log: Mutex::new(None),
+            out: Mutex::new(None),
         }
     }
 
@@ -61,6 +65,7 @@ impl Ui {
             visible,
             bar: RwLock::new(ProgressBar::hidden()),
             log: Mutex::new(log),
+            out: Mutex::new(Some(BufWriter::new(std::io::stdout()))),
         }
     }
 
@@ -69,6 +74,23 @@ impl Ui {
         if let Some(log) = self.log.lock().expect("log").as_mut() {
             let now = chrono::Utc::now().format("%H:%M:%S%.3f");
             let _ = writeln!(log, "{now} {}", line());
+        }
+    }
+
+    /// Prints a line of the command's output, and logs it. Lines go out as
+    /// they come - a command reporting on every file holds none of them.
+    pub fn print(&self, line: &str) {
+        self.log(|| line.to_string());
+        let mut guard = self.out.lock().expect("out");
+        let Some(out) = guard.as_mut() else { return };
+        if self.visible {
+            // Above the progress bar, without tearing it.
+            self.bar.read().expect("bar").suspend(|| {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            });
+        } else {
+            let _ = writeln!(out, "{line}");
         }
     }
 
@@ -108,6 +130,9 @@ impl Ui {
         self.done();
         if let Some(log) = self.log.lock().expect("log").as_mut() {
             let _ = log.flush();
+        }
+        if let Some(out) = self.out.lock().expect("out").as_mut() {
+            let _ = out.flush();
         }
     }
 }

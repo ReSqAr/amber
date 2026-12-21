@@ -12,7 +12,7 @@ use crate::model::{
 use anyhow::{Context, Result, bail};
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor, DB, DBCompressionType,
-    Direction, IteratorMode, Options, WriteBatch,
+    Direction, IteratorMode, Options, WriteBatch, WriteBufferManager,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -38,7 +38,20 @@ const VV: &str = "vv";
 /// Local odds and ends: this repository's id, its clock, its remotes.
 const META: &str = "meta";
 
-const TABLES: [&str; 8] = [LOG, FILES, BLOBS, NAMES, REPOS, SEEN, VV, META];
+/// Reduced: `blob ++ path` for every current file - who refers to a blob.
+const REFS: &str = "refs";
+/// Working space for one command: whatever would otherwise have to be held
+/// in memory per file. Emptied when the database is opened.
+const SCRATCH: &str = "scratch";
+
+const TABLES: [&str; 10] = [
+    LOG, FILES, BLOBS, NAMES, REPOS, SEEN, VV, META, REFS, SCRATCH,
+];
+
+/// Memory the database may use for reading and for writing, whatever its
+/// size: what a command needs does not grow with the number of files.
+const BLOCK_CACHE: usize = 48 * 1024 * 1024;
+const WRITE_BUFFERS: usize = 48 * 1024 * 1024;
 
 const KEY_ID: &[u8] = b"id";
 const KEY_HLC: &[u8] = b"hlc";
@@ -68,6 +81,10 @@ fn name_key(repo: &RepoId, name: &str) -> Vec<u8> {
     [&repo.0[..], name.to_ascii_lowercase().as_bytes()].concat()
 }
 
+fn ref_key(blob: &BlobId, path: &[u8]) -> Vec<u8> {
+    [&blob.0[..], path].concat()
+}
+
 fn options() -> Options {
     let mut opts = Options::default();
     opts.create_if_missing(true);
@@ -75,6 +92,11 @@ fn options() -> Options {
     opts.increase_parallelism(num_cpus::get().try_into().unwrap_or(4));
     opts.set_max_background_jobs(4);
     opts.set_bytes_per_sync(8 * 1024 * 1024);
+    // All tables together, not each - and a writer that gets ahead of the
+    // flushing waits for it rather than piling up more.
+    let buffers = WriteBufferManager::new_write_buffer_manager(WRITE_BUFFERS, true);
+    opts.set_write_buffer_manager(&buffers);
+    opts.set_max_open_files(256);
     opts
 }
 
@@ -89,9 +111,12 @@ fn table_options(cache: &Cache) -> Options {
     opts.set_block_based_table_factory(&block);
     opts.set_compression_type(DBCompressionType::Lz4);
     opts.set_level_compaction_dynamic_level_bytes(true);
-    opts.set_write_buffer_size(32 * 1024 * 1024);
+    opts.set_write_buffer_size(16 * 1024 * 1024);
     opts
 }
+
+/// Keys and values of the working space.
+pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The state only the single writer touches.
 struct Writer {
@@ -130,7 +155,7 @@ impl Store {
     }
 
     fn open_with(path: &Path, new_id: Option<RepoId>) -> Result<Self> {
-        let cache = Cache::new_lru_cache(128 * 1024 * 1024);
+        let cache = Cache::new_lru_cache(BLOCK_CACHE);
         let tables = TABLES
             .iter()
             .map(|name| ColumnFamilyDescriptor::new(*name, table_options(&cache)));
@@ -156,11 +181,13 @@ impl Store {
             vv.insert(dec::<RepoId>(&k)?, dec::<u64>(&v)?);
         }
 
-        Ok(Self {
+        let store = Self {
             db,
             id,
             writer: Mutex::new(Writer { vv, hlc }),
-        })
+        };
+        store.scratch_clear()?;
+        Ok(store)
     }
 
     pub fn id(&self) -> RepoId {
@@ -272,7 +299,7 @@ impl Store {
 
         // The current state of every key these entries write - one batched
         // read per table instead of a read per entry.
-        let mut files: HashMap<&[u8], Option<Stamp>> = HashMap::new();
+        let mut files: HashMap<&[u8], Option<(Stamp, Option<BlobId>)>> = HashMap::new();
         let mut blobs: HashMap<[u8; 48], Option<Stamp>> = HashMap::new();
         let mut repos: HashMap<RepoId, Option<Stamp>> = HashMap::new();
         for e in &accepted {
@@ -296,7 +323,7 @@ impl Store {
             let keys: Vec<&[u8]> = files.keys().copied().collect();
             let found: Vec<Option<FileState>> = self.lookup(FILES, &keys)?;
             for (k, v) in keys.into_iter().zip(found) {
-                files.insert(k, v.map(|s| s.stamp));
+                files.insert(k, v.map(|s| (s.stamp, s.blob)));
             }
             let keys: Vec<[u8; 48]> = blobs.keys().copied().collect();
             let found: Vec<Option<BlobState>> = self.lookup(BLOBS, &keys)?;
@@ -350,10 +377,19 @@ impl Store {
                     (None, None)
                 }
             };
-            if let Some((path, blob)) = file
-                && wins(files.get_mut(path.as_slice()).expect("looked up"), stamp)
-            {
-                batch.put_cf(self.cf(FILES), path, enc(&FileState { stamp, blob })?);
+            if let Some((path, blob)) = file {
+                let current = files.get_mut(path.as_slice()).expect("looked up");
+                if current.is_none_or(|(c, _)| c < stamp) {
+                    // The index of who refers to a blob follows the file.
+                    if let Some((_, Some(old))) = current {
+                        batch.delete_cf(self.cf(REFS), ref_key(old, path));
+                    }
+                    if let Some(new) = blob {
+                        batch.put_cf(self.cf(REFS), ref_key(&new, path), []);
+                    }
+                    *current = Some((stamp, blob));
+                    batch.put_cf(self.cf(FILES), path, enc(&FileState { stamp, blob })?);
+                }
             }
             if let Some((repo, blob, size, present, at)) = blob {
                 let key = blob_key(&blob, &repo);
@@ -486,32 +522,136 @@ impl Store {
             .collect()
     }
 
-    /// The size of every blob anyone has ever been recorded as holding.
-    pub fn blob_sizes(&self) -> Result<HashMap<BlobId, u64>> {
-        let mut sizes = HashMap::new();
-        for item in self.db.iterator_cf(self.cf(BLOBS), IteratorMode::Start) {
-            let (k, v) = item?;
-            if k.len() == 48 {
-                let blob = BlobId(k[..32].try_into().expect("32 bytes"));
-                sizes.insert(blob, dec::<BlobState>(&v)?.size);
-            }
-        }
-        Ok(sizes)
-    }
-
-    /// Every blob `repo` is recorded as holding.
-    pub fn blobs_of(&self, repo: &RepoId) -> Result<Vec<(BlobId, BlobState)>> {
-        let mut blobs = Vec::new();
+    /// Every blob `repo` is recorded as holding, a chunk at a time.
+    pub fn blobs_of(
+        &self,
+        repo: &RepoId,
+        each: &mut dyn FnMut(Vec<(BlobId, BlobState)>) -> Result<()>,
+    ) -> Result<()> {
+        let mut chunk = Vec::with_capacity(CHUNK);
         for item in self.db.iterator_cf(self.cf(BLOBS), IteratorMode::Start) {
             let (k, v) = item?;
             if k.len() == 48 && k[32..] == repo.0 {
                 let state: BlobState = dec(&v)?;
                 if state.present {
-                    blobs.push((BlobId(k[..32].try_into().expect("32 bytes")), state));
+                    chunk.push((BlobId(k[..32].try_into().expect("32 bytes")), state));
+                    if chunk.len() >= CHUNK {
+                        each(std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK)))?;
+                    }
                 }
             }
         }
-        Ok(blobs)
+        each(chunk)
+    }
+
+    /// Whether any current file refers to each of `blobs`.
+    pub fn referenced(&self, blobs: &[BlobId]) -> Result<Vec<bool>> {
+        let mut iter = self.db.raw_iterator_cf(self.cf(REFS));
+        blobs
+            .iter()
+            .map(|blob| {
+                iter.seek(blob.0);
+                iter.status()?;
+                Ok(iter.key().is_some_and(|k| k.starts_with(&blob.0)))
+            })
+            .collect()
+    }
+
+    /// The paths of the current files that refer to `blob`, in order.
+    pub fn refs<'a>(&'a self, blob: &BlobId) -> impl Iterator<Item = Result<RelPath>> + 'a {
+        let blob = *blob;
+        self.db
+            .iterator_cf(
+                self.cf(REFS),
+                IteratorMode::From(&blob.0, Direction::Forward),
+            )
+            .map(|item| Ok(item?.0))
+            .take_while(move |key: &Result<Box<[u8]>>| {
+                key.as_ref().map_or(true, |k| k.starts_with(&blob.0))
+            })
+            .map(|key| Ok(key?[32..].to_vec()))
+    }
+
+    /// Every blob a current file refers to, each once, a chunk at a time.
+    pub fn referenced_blobs(&self, each: &mut dyn FnMut(Vec<BlobId>) -> Result<()>) -> Result<()> {
+        let mut chunk: Vec<BlobId> = Vec::with_capacity(CHUNK);
+        let mut last = None;
+        for item in self.db.iterator_cf(self.cf(REFS), IteratorMode::Start) {
+            let (k, _) = item?;
+            let blob = BlobId(k[..32].try_into().context("refs key")?);
+            if last != Some(blob) {
+                last = Some(blob);
+                chunk.push(blob);
+                if chunk.len() >= CHUNK {
+                    each(std::mem::replace(&mut chunk, Vec::with_capacity(CHUNK)))?;
+                }
+            }
+        }
+        each(chunk)
+    }
+
+    /// The size of a blob, if anyone was ever recorded as holding it.
+    pub fn size_of(&self, blob: &BlobId) -> Result<Option<u64>> {
+        let mode = IteratorMode::From(&blob.0, Direction::Forward);
+        match self.db.iterator_cf(self.cf(BLOBS), mode).next() {
+            Some(item) => {
+                let (k, v) = item?;
+                let found = k.len() == 48 && k[..32] == blob.0;
+                Ok(found
+                    .then(|| dec::<BlobState>(&v).map(|s| s.size))
+                    .transpose()?)
+            }
+            None => Ok(None),
+        }
+    }
+
+    // ---- working space ---------------------------------------------------
+
+    pub fn scratch_clear(&self) -> Result<()> {
+        Ok(self
+            .db
+            .delete_range_cf(self.cf(SCRATCH), &[][..], &[0xff; 9][..])?)
+    }
+
+    pub fn scratch_put(&self, items: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        for (k, v) in items {
+            batch.put_cf(self.cf(SCRATCH), k, v);
+        }
+        // Nothing here outlives the command, so nothing is logged for it.
+        let mut options = rocksdb::WriteOptions::default();
+        options.disable_wal(true);
+        Ok(self.db.write_opt(batch, &options)?)
+    }
+
+    /// Everything in the working space whose key starts with `prefix`, in
+    /// key order, a chunk at a time, the prefix taken off.
+    pub fn scratch_scan(
+        &self,
+        prefix: &[u8],
+        each: &mut dyn FnMut(Rows) -> Result<()>,
+    ) -> Result<()> {
+        let mut chunk = Vec::new();
+        let mode = IteratorMode::From(prefix, Direction::Forward);
+        for item in self.db.iterator_cf(self.cf(SCRATCH), mode) {
+            let (k, v) = item?;
+            let Some(rest) = k.strip_prefix(prefix) else {
+                break;
+            };
+            chunk.push((rest.to_vec(), v.into_vec()));
+            if chunk.len() >= CHUNK {
+                each(std::mem::take(&mut chunk))?;
+            }
+        }
+        each(chunk)
+    }
+
+    pub fn scratch_get<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.db
+            .batched_multi_get_cf(self.cf(SCRATCH), keys.iter(), false)
+            .into_iter()
+            .map(|r| Ok(r?.map(|bytes| bytes.to_vec())))
+            .collect()
     }
 
     /// The repositories that hold `blob`.

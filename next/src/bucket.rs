@@ -36,8 +36,10 @@ const LOG: &str = ".amb/log/";
 /// Blobs are recorded as held once this many have arrived, so an interrupted
 /// transfer repeats little.
 const BATCH: usize = 512;
-/// The most entries in one segment.
-const SEGMENT: usize = 100_000;
+/// The most entries in one segment. Entries handed over are written out
+/// whenever this many have gathered, and a segment is read back whole, so
+/// this bounds what a log of any length takes in memory.
+const SEGMENT: usize = 16_384;
 
 struct Segment {
     first: u64,
@@ -50,8 +52,9 @@ pub struct Bucket {
     info: Info,
     /// The segments per origin, in order - listed once, then kept current.
     segments: Option<BTreeMap<RepoId, Vec<Segment>>>,
-    /// Entries handed over and not yet written.
+    /// Entries handed over and not yet written, and how many.
     pending: BTreeMap<RepoId, Vec<Entry>>,
+    gathered: usize,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -175,26 +178,30 @@ impl Bucket {
             info,
             segments: None,
             pending: BTreeMap::new(),
+            gathered: 0,
         })
     }
 
     fn segments(&mut self) -> Result<&mut BTreeMap<RepoId, Vec<Segment>>> {
         if self.segments.is_none() {
             let mut segments: BTreeMap<RepoId, Vec<Segment>> = BTreeMap::new();
-            for (key, _) in self.objects.list(LOG)? {
-                let parsed = (|| {
-                    let mut parts = key.strip_prefix(LOG)?.split('/');
-                    let origin = RepoId(unhex(parts.next()?)?);
-                    let (first, last) = parts.next()?.split_once('-')?;
-                    Some((origin, first.parse().ok()?, last.parse().ok()?))
-                })();
-                if let Some((origin, first, last)) = parsed {
-                    segments
-                        .entry(origin)
-                        .or_default()
-                        .push(Segment { first, last, key });
+            self.objects.list(LOG, &mut |keys| {
+                for (key, _) in keys {
+                    let parsed = (|| {
+                        let mut parts = key.strip_prefix(LOG)?.split('/');
+                        let origin = RepoId(unhex(parts.next()?)?);
+                        let (first, last) = parts.next()?.split_once('-')?;
+                        Some((origin, first.parse().ok()?, last.parse().ok()?))
+                    })();
+                    if let Some((origin, first, last)) = parsed {
+                        segments
+                            .entry(origin)
+                            .or_default()
+                            .push(Segment { first, last, key });
+                    }
                 }
-            }
+                Ok(())
+            })?;
             for run in segments.values_mut() {
                 run.sort_by_key(|s| (s.first, s.last));
             }
@@ -286,13 +293,18 @@ impl Remote for Bucket {
     }
 
     fn apply(&mut self, entries: Vec<Entry>) -> Result<()> {
+        self.gathered += entries.len();
         for entry in entries {
             self.pending.entry(entry.origin).or_default().push(entry);
+        }
+        if self.gathered >= SEGMENT {
+            self.settle()?;
         }
         Ok(())
     }
 
     fn settle(&mut self) -> Result<()> {
+        self.gathered = 0;
         for (origin, entries) in std::mem::take(&mut self.pending) {
             let mut have = reach(self.segments()?.entry(origin).or_default(), 0);
             let fresh: Vec<Entry> = entries.into_iter().filter(|e| e.seq > have).collect();
@@ -364,39 +376,56 @@ impl Remote for Bucket {
     }
 
     /// Compares what is recorded with what is listed: every blob has to be
-    /// there under its name, at its size. Content is not read back.
+    /// there under its name, at its size. Content is not read back. The
+    /// listing is laid out in the repository's working space, not in memory.
     fn verify(&mut self, local: &Repo) -> Result<(u64, u64)> {
-        let mut listed: HashMap<String, u64> = HashMap::new();
-        for (key, size) in self.objects.list("")? {
-            // Some S3-compatible servers list keys URL-encoded whether asked
-            // to or not. A name is looked for under both readings.
-            if let Some(decoded) = url_decoded(&key) {
-                listed.insert(decoded, size);
-            }
-            listed.insert(key, size);
-        }
-        let recorded = local.store.blobs_of(&self.info.id)?;
-        let lost: Vec<Event> = recorded
-            .iter()
-            .filter(|(_, state)| {
-                let found = state.at.as_ref().and_then(|name| listed.get(name));
-                found != Some(&state.size)
-            })
-            .map(|(blob, state)| {
-                local
-                    .ui
-                    .log(|| format!("blob {blob} is lost from the store"));
-                Event::Blob {
-                    repo: self.info.id,
-                    blob: *blob,
-                    size: state.size,
-                    present: false,
-                    at: state.at.clone(),
+        let key = |name: &str| [b"l", name.as_bytes()].concat();
+        local.store.scratch_clear()?;
+        self.objects.list("", &mut |listed| {
+            let mut rows = Vec::with_capacity(listed.len());
+            for (name, size) in listed {
+                // Some S3-compatible servers list keys URL-encoded whether
+                // asked to or not. A name is looked for under both readings.
+                if let Some(decoded) = url_decoded(&name) {
+                    rows.push((key(&decoded), size.to_be_bytes().to_vec()));
                 }
-            })
-            .collect();
-        let count = lost.len() as u64;
-        local.store.append(lost, &[])?;
-        Ok((recorded.len() as u64, count))
+                rows.push((key(&name), size.to_be_bytes().to_vec()));
+            }
+            local.store.scratch_put(&rows)
+        })?;
+
+        let (mut checked, mut lost) = (0u64, 0u64);
+        let me = self.info.id;
+        local.store.blobs_of(&me, &mut |recorded| {
+            let names: Vec<Vec<u8>> = recorded
+                .iter()
+                .map(|(_, state)| key(state.at.as_deref().unwrap_or("")))
+                .collect();
+            let listed = local.store.scratch_get(&names)?;
+            let gone: Vec<Event> = recorded
+                .iter()
+                .zip(listed)
+                .filter(|((_, state), listed)| {
+                    state.at.is_none() || listed.as_deref() != Some(&state.size.to_be_bytes()[..])
+                })
+                .map(|((blob, state), _)| {
+                    local
+                        .ui
+                        .log(|| format!("blob {blob} is lost from the store"));
+                    Event::Blob {
+                        repo: me,
+                        blob: *blob,
+                        size: state.size,
+                        present: false,
+                        at: state.at.clone(),
+                    }
+                })
+                .collect();
+            checked += recorded.len() as u64;
+            lost += gone.len() as u64;
+            local.store.append(gone, &[])
+        })?;
+        local.store.scratch_clear()?;
+        Ok((checked, lost))
     }
 }

@@ -94,6 +94,17 @@ fn select(path: &str) -> Selector {
     }
 }
 
+/// The paths each orphaned blob was last known by.
+fn orphans(repo: &Repo) -> Vec<Vec<Vec<u8>>> {
+    let mut found = Vec::new();
+    ops::orphaned(repo, &mut |_, _, paths| {
+        found.push(paths.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    found
+}
+
 fn rm(repo: &Repo, path: &str) {
     assert!(!ops::rm(repo, &[select(path)], true).unwrap().failed);
 }
@@ -521,7 +532,7 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
     write(a_dir.path(), "two.txt", "two");
     add(&a);
     remote::push(&a, store.as_mut(), &[]).unwrap();
-    assert_eq!(ops::fsck(&a).unwrap(), (2, vec![]));
+    assert_eq!(ops::fsck(&a).unwrap(), (2, 0));
     assert_eq!(store.verify(&a).unwrap(), (2, 0));
 
     // One blob rots in the repository, one object disappears from the store.
@@ -534,10 +545,8 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
     fs::write(&blob_path, "eno").unwrap();
     fs::remove_file(stored.join("two.txt")).unwrap();
 
-    let (checked, lost) = ops::fsck(&a).unwrap();
-    assert_eq!((checked, lost.len()), (2, 1));
-    assert!(lost[0].starts_with("blob corrupted "), "{lost:?}");
-    assert_eq!(ops::fsck(&a).unwrap(), (1, vec![]));
+    assert_eq!(ops::fsck(&a).unwrap(), (2, 1));
+    assert_eq!(ops::fsck(&a).unwrap(), (1, 0));
     assert_eq!(store.verify(&a).unwrap(), (2, 1));
 
     // Each side can make the other whole again.
@@ -562,7 +571,7 @@ fn moving_and_removing_files() {
 
     // A directory moves with everything under it - and only that.
     let moved = ops::mv(&a, &select("album"), &select("2019/album")).unwrap();
-    assert_eq!(moved.lines, ["moved 2 files (2 materialised)"]);
+    assert_eq!((moved.files, moved.on_disk), (2, 2));
     assert!(dir.path().join("2019/album/one.txt").exists());
     assert!(dir.path().join("album-2/three.txt").exists());
     let states = status(&a);
@@ -583,10 +592,10 @@ fn moving_and_removing_files() {
     );
 
     // Removed without --hard, a file stays on disk as the user's own.
-    assert!(ops::orphaned(&a).unwrap().is_empty());
+    assert!(orphans(&a).is_empty());
     ops::rm(&a, &[select("album-2")], false).unwrap();
     assert_eq!(status(&a)["album-2/three.txt"], State::New);
-    assert_eq!(ops::orphaned(&a).unwrap().len(), 1);
+    assert_eq!(orphans(&a), [vec![b"album-2/three.txt".to_vec()]]);
     remote::materialise(&a).unwrap();
     assert!(dir.path().join("album-2/three.txt").exists());
 

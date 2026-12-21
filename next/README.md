@@ -127,6 +127,53 @@ has since run both the S3 backend (against VersityGW) and the wire protocol
 over real SSH. Neither has been run against a real provider or over a real
 network.
 
+### Memory
+
+No command keeps a list, set or map with an entry per file. Files, blobs and
+log entries are worked through 4,096 at a time; output lines are printed as
+they are produced; what has to be remembered across chunks - a store's
+listing during `fsck`, what `sync` still has to materialise, which inodes
+`assimilate` has already read - goes to a scratch table in the database
+instead of the heap. The database itself is held to fixed budgets whatever
+its size: 48 MB of block cache, 48 MB of write buffers (a writer that gets
+ahead of flushing waits), 256 open files. A store's log is written in
+segments of 16,384 entries, which is also the most that is read back at once.
+
+Peak resident memory, tiny files so that nothing but the per-file overhead
+shows, before and after this was done:
+
+| command | before, MB at 100k / 300k / 900k files | after |
+|---|---|---|
+| `status`, everything new | 32 / 56 / - | 23 / 27 / 30 |
+| `add` | 76 / 154 / - | 82 / 104 / 169 |
+| `status`, nothing changed | 62 / 106 / 237 | 54 / 91 / 108 |
+| `sync`, receiving all history | 68 / 152 / 227 | 85 / 118 / 200 |
+| `status`, everything missing | 52 / 88 / 230 | 35 / 65 / 69 |
+| `missing` | 55 / 134 / 349 | 36 / 64 / 70 |
+| `missing --summary` | 42 / 91 / 243 | 34 / 64 / 68 |
+| `pull` from a local repository, materialising | 109 / 257 / 487 | 119 / 194 / 207 |
+| `push` to a directory store | 136 / 295 / 423 | 118 / 120 / 152 |
+| `fsck` of the store | 73 / 178 / 370 | 58 / 87 / 90 |
+| `fsck` | 73 / 155 / 310 | 74 / 129 / 130 |
+| `pull` from a directory store | 154 / 276 / 458 | 125 / 149 / 190 |
+| `rm --hard` of 40,000 files | 82 / 72 / 93 | 43 / 43 / 45 |
+| `orphaned` | 127 / 200 / 267 | 81 / 91 / 103 |
+| `assimilate`, then materialising | not measured | 120 / 199 / 228 |
+| `mv` of a directory of 20,000 files | not measured | 51 / 49 / 49 |
+
+What is left grows from 100k to 300k because the database's budgets are not
+yet full at 100k, and then flattens. It is not perfectly flat: `add`, `sync`
+and the transfers still gain some tens of MB between 300k and 900k, of which
+about 35 MB (measured on `add`) is the allocator keeping an arena per thread.
+Commands that open two repositories in one process (`sync`, `pull` and `push`
+with a `local` remote) carry two databases' budgets. Transfers add their
+buffers on top: 8 blobs in flight, 8 MB parts for S3.
+
+Still proportional to something, by design: the version vector (one entry
+per repository ever seen), `missing --summary` (one counter per directory
+down to the requested depth), and the list of a store's log segments (one
+entry per 16,384 events).
+
 ## A convergence bug this design avoids
 
 `a` adds `f.txt`. `b`, without having synced, adds its own `f.txt` and then

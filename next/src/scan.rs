@@ -21,7 +21,6 @@ use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use ignore::overrides::OverrideBuilder;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
-use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -109,12 +108,6 @@ fn decide(tracked: &Option<FileState>, disk: BlobId, held: bool) -> State {
         Some(None) if held => State::Outdated,
         Some(None) | None => State::New,
     }
-}
-
-fn path_digest(path: &[u8]) -> [u8; 16] {
-    let mut digest = [0u8; 16];
-    digest.copy_from_slice(&blake3::hash(path).as_bytes()[..16]);
-    digest
 }
 
 // ---- walk -----------------------------------------------------------------
@@ -214,17 +207,15 @@ fn walk(root: &Path, tx: Sender<Vec<Found>>) -> Result<()> {
 
 // ---- classify -------------------------------------------------------------
 
-/// Settles what it can from the database and passes the rest on. Returns the
-/// tracked paths it saw on disk, so that the ones it did not see can be found.
+/// Settles what it can from the database and passes the rest on.
 fn classify(
     repo: &Repo,
     mode: Mode,
     rx: Receiver<Vec<Found>>,
     work: Sender<Job>,
     done: Sender<Vec<Done>>,
-) -> Result<HashSet<[u8; 16]>> {
+) -> Result<()> {
     let me = repo.id();
-    let mut on_disk = HashSet::new();
 
     for batch in rx {
         let paths: Vec<&[u8]> = batch.iter().map(|f| f.path.as_slice()).collect();
@@ -246,10 +237,6 @@ fn classify(
         let mut settled = Vec::with_capacity(batch.len());
         for ((found, tracked), disk) in batch.into_iter().zip(tracked).zip(disk) {
             let target = tracked.as_ref().and_then(|f| f.blob);
-            if target.is_some() {
-                on_disk.insert(path_digest(&found.path));
-            }
-
             let state = match disk {
                 Some(disk) => Some(decide(&tracked, disk, held.next().flatten().is_some())),
                 // A tracked file has to be read to say anything about it; an
@@ -279,7 +266,7 @@ fn classify(
                         disk,
                     };
                     if work.send(job).is_err() {
-                        return Ok(on_disk);
+                        return Ok(());
                     }
                 }
             }
@@ -288,7 +275,7 @@ fn classify(
             break;
         }
     }
-    Ok(on_disk)
+    Ok(())
 }
 
 // ---- hash and store -------------------------------------------------------
@@ -396,12 +383,10 @@ fn collect(
     repo.store.append(events, &seen)
 }
 
-/// Tracked files the walk did not come across.
-fn missing(
-    repo: &Repo,
-    on_disk: &HashSet<[u8; 16]>,
-    on_item: &mut dyn FnMut(Item) -> Result<()>,
-) -> Result<()> {
+/// Tracked files that are not on disk. Found by asking for each one rather
+/// than by remembering what the walk came across: that costs a `stat` per
+/// file, of an entry the walk has just had read, and no memory at all.
+fn missing(repo: &Repo, on_item: &mut dyn FnMut(Item) -> Result<()>) -> Result<()> {
     let me = repo.id();
     let mut pending: Vec<(RelPath, BlobId)> = Vec::new();
     let mut flush = |pending: &mut Vec<(RelPath, BlobId)>| -> Result<()> {
@@ -424,7 +409,7 @@ fn missing(
     for file in repo.store.files(b"") {
         let (path, state) = file?;
         if let Some(blob) = state.blob
-            && !on_disk.contains(&path_digest(&path))
+            && !std::fs::symlink_metadata(repo.abs(&path)).is_ok_and(|m| m.is_file())
         {
             pending.push((path, blob));
             if pending.len() >= CHUNK {
@@ -441,7 +426,7 @@ pub fn scan(repo: &Repo, mode: Mode, on_item: &mut dyn FnMut(Item) -> Result<()>
     let (work_tx, work_rx) = bounded::<Job>(CHANNEL * 4);
     let (done_tx, done_rx) = bounded::<Vec<Done>>(CHANNEL);
 
-    let on_disk = thread::scope(|s| {
+    thread::scope(|s| {
         let walker = s.spawn(move || walk(repo.root(), found_tx));
         let classifier = {
             let done_tx = done_tx.clone();
@@ -462,17 +447,14 @@ pub fn scan(repo: &Repo, mode: Mode, on_item: &mut dyn FnMut(Item) -> Result<()>
 
         let join =
             |r: thread::Result<Result<()>>| r.map_err(|_| anyhow!("a scan stage panicked"))?;
-        let on_disk = classifier
-            .join()
-            .map_err(|_| anyhow!("a scan stage panicked"))?;
+        join(classifier.join())?;
         for worker in workers {
             join(worker.join())?;
         }
         join(walker.join())?;
-        collected?;
-        on_disk
+        collected
     })
     .context("scanning")?;
 
-    missing(repo, &on_disk, on_item)
+    missing(repo, on_item)
 }
