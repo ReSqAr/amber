@@ -99,7 +99,9 @@ blob store?".
 ## Measurements
 
 300,000 files (1.9 GB, ~2% duplicates), 4 cores, warm page cache, both built
-`--release`. Time and peak memory:
+`--release`. Time and peak memory, taken before the work described under
+[Memory](#memory) and not repeated since - the memory figures of amber-next
+are superseded by the table there:
 
 | step | amber | amber-next |
 |---|---|---|
@@ -162,12 +164,25 @@ shows, before and after this was done:
 | `mv` of a directory of 20,000 files | not measured | 51 / 49 / 49 |
 
 What is left grows from 100k to 300k because the database's budgets are not
-yet full at 100k, and then flattens. It is not perfectly flat: `add`, `sync`
-and the transfers still gain some tens of MB between 300k and 900k, of which
-about 35 MB (measured on `add`) is the allocator keeping an arena per thread.
-Commands that open two repositories in one process (`sync`, `pull` and `push`
-with a `local` remote) carry two databases' budgets. Transfers add their
-buffers on top: 8 blobs in flight, 8 MB parts for S3.
+yet full at 100k, and then flattens. At 2.7 million files: `status`
+everything new 24 MB, `missing` 71 MB, `status` everything missing 84 MB,
+`status` nothing changed 120 MB, `add` 196 MB, `sync` receiving all history
+231 MB. So it is flat for everything that reads, and close to it for what
+writes: `add` and `sync` gain about 30 MB between 900k and 2.7 million
+files. About 35 MB of `add`'s figure (measured at 900k) is the allocator
+keeping an arena per thread; where the rest of that slope comes from was
+not tracked down.
+
+Commands that open two repositories in one process (`sync`, `pull` and
+`push` with a `local` remote) carry two databases' budgets. Transfers add
+their buffers on top: 8 blobs in flight, 8 MB parts for S3.
+
+The fixed budgets cost time once the database outgrows them. At 300k files
+nothing got slower (`add` 10.8 s before, 9.9-11.4 s after; `pull` 16.9 s
+before, 17.0-18.2 s after). At 900k `pull` from a local repository went from
+74 s to about 125 s and `push` to a directory store from 70 s to 86-92 s,
+and at 2.7 million `add` takes 354 s - ten times the 900k figure for three
+times the files. The budgets are two constants in `store.rs`.
 
 Still proportional to something, by design: the version vector (one entry
 per repository ever seen), `missing --summary` (one counter per directory
