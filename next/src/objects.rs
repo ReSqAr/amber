@@ -6,16 +6,23 @@ use crate::model::BlobId;
 use crate::remote::TRANSFERS;
 use crate::repo::{hash_file_watched, parallel};
 use anyhow::{Context, Result, bail};
+use futures::future::{self, Either};
+use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path as Key;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
+use object_store::{
+    BackoffConfig, ClientOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode,
+    PutOptions, PutPayload, PutResult, RetryConfig,
+};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 /// A key, the size of its object, and the tag the store gives it.
 pub type Listed = (String, u64, Option<String>);
@@ -67,6 +74,10 @@ pub trait Objects {
     /// Reads each object and tells what its content hashes to - nothing for
     /// a key that has no object.
     fn digest(&mut self, keys: &[String], watch: &Watch) -> Result<Vec<Option<BlobId>>>;
+    /// Something the user should hear about the store, once.
+    fn note(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Runs `work` on every item, several at a time, and returns what it made
@@ -246,13 +257,55 @@ fn copy(from: &Path, to: &Path, watch: &Watch) -> std::io::Result<()> {
 /// How many requests are in flight at once. More than for files on a disk:
 /// most of a small upload is waiting for the answer.
 const REQUESTS: usize = 2 * TRANSFERS;
-/// Files up to this size go up in one request; larger ones in parts of it.
+/// Files up to this size go up in one request; larger ones in parts of it,
+/// this many of a file at once.
 const PART: usize = 8 * 1024 * 1024;
+const PARTS: usize = 4;
+
+/// How long a request that sends data may take at most. Requests carrying
+/// data are held to [`REQUESTS`] at once, files and parts together, so each
+/// gets its share of the line: 16 parts of 8 MiB in 10 minutes is 1.8 Mbit/s.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a request that fetches data may go without receiving anything.
+/// A download is held to nothing else: a large file on a slow line takes what
+/// it takes, and an interrupted one goes on from where it broke off.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a request is tried again for. A store checks a signature's age
+/// when a request arrives and refuses one older than 15 minutes, and a
+/// request is retried with its first signature. A download that goes on from
+/// where it broke off is a new request.
+const RETRY_FOR: Duration = Duration::from_secs(12 * 60);
+
+/// Retries that wait out an outage of a few minutes: a router restarting, a
+/// line dropping. The time between tries grows to 30 s; the store is not
+/// asked more than about 40 times.
+fn patient(retry_for: Duration) -> RetryConfig {
+    RetryConfig {
+        max_retries: 100,
+        retry_timeout: retry_for,
+        backoff: BackoffConfig {
+            init_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+            base: 3.,
+        },
+    }
+}
 
 pub struct S3 {
-    store: AmazonS3,
+    /// For what sends data, and for what fetches it.
+    sender: AmazonS3,
+    fetcher: AmazonS3,
     prefix: String,
     runtime: tokio::runtime::Runtime,
+    guard: Guard,
+    sending: Semaphore,
+}
+
+/// Whether uploads are still sent "only if absent", and what there is to
+/// tell about it.
+struct Guard {
+    conditional: AtomicBool,
+    note: Mutex<Option<String>>,
 }
 
 impl S3 {
@@ -271,22 +324,63 @@ impl S3 {
             p => format!("{p}/"),
         };
         // Built from the settings alone - never from the environment.
-        let builder = AmazonS3Builder::new()
-            .with_bucket_name(bucket)
-            .with_endpoint(&settings.endpoint)
-            .with_allow_http(settings.endpoint.starts_with("http://"))
-            .with_region(&settings.region)
-            .with_access_key_id(&settings.access_key_id)
-            .with_secret_access_key(&settings.secret_access_key);
-        let store = builder.build()?;
+        let client = |options: ClientOptions, retry: RetryConfig| {
+            AmazonS3Builder::new()
+                .with_bucket_name(bucket)
+                .with_endpoint(&settings.endpoint)
+                .with_region(&settings.region)
+                .with_access_key_id(&settings.access_key_id)
+                .with_secret_access_key(&settings.secret_access_key)
+                .with_client_options(options.with_connect_timeout(Duration::from_secs(10)))
+                .with_retry(retry)
+                // After the client options, which would reset it.
+                .with_allow_http(settings.endpoint.starts_with("http://"))
+                .build()
+        };
+        // No stall timeout here: the HTTP client counts it from when a
+        // request starts, not from when it last moved, so it would end every
+        // part that takes longer to send. A connection whose data the store
+        // stops taking is ended by the client's TCP user timeout of 30 s.
+        let sender = client(
+            ClientOptions::new().with_timeout(SEND_TIMEOUT),
+            patient(RETRY_FOR),
+        )?;
+        let fetcher = client(
+            ClientOptions::new()
+                .with_timeout_disabled()
+                .with_read_timeout(STALL_TIMEOUT),
+            patient(RETRY_FOR),
+        )?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?;
+        // The clients above wait out an outage for minutes. A store that
+        // cannot be reached at all - a mistyped endpoint, a wrong key - is
+        // told at once instead.
+        let first = client(
+            ClientOptions::new().with_timeout(Duration::from_secs(30)),
+            RetryConfig {
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(30),
+                backoff: BackoffConfig::default(),
+            },
+        )?;
+        let id = Key::parse(format!("{prefix}.amb/id"))?;
+        match runtime.block_on(first.head(&id)) {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => bail!("cannot use {url} at {}: {e}", settings.endpoint),
+        }
         Ok(Self {
-            store,
+            sender,
+            fetcher,
             prefix,
             runtime,
+            sending: Semaphore::new(REQUESTS),
+            guard: Guard {
+                conditional: AtomicBool::new(true),
+                note: Mutex::new(None),
+            },
         })
     }
 
@@ -297,48 +391,145 @@ impl S3 {
 
 /// Uploads a file unless its key is taken. The store is asked first, so a
 /// name that was taken before is found whatever the store supports. The
-/// upload of a file that fits one request is also made conditional: a store
-/// that honours that refuses it if someone took the name in the meantime.
-/// Not every store does (rclone's S3 server writes over it), and a larger
-/// file has no such guard; what is left is the moment between asking and
+/// upload of a file that fits one request is also sent "only if absent"
+/// (`If-None-Match: *`): a store that honours that refuses it if someone took
+/// the name in the meantime. Not every store does, and none is required to:
+/// one that ignores it writes over (rclone's S3 server), and one that refuses
+/// the request outright is sent uploads without it from then on. A larger
+/// file has no such guard. What is left is the moment between asking and
 /// writing, and `fsck` of the store notices by the tag if anything was
 /// written over in it.
-async fn upload_one(store: &AmazonS3, key: Key, path: &Path, watch: &Watch<'_>) -> Result<Put> {
-    match store.head(&key).await {
-        Ok(_) => return Ok(Put::Exists),
-        Err(object_store::Error::NotFound { .. }) => {}
-        Err(e) => return Err(e.into()),
+async fn upload_one(
+    store: &AmazonS3,
+    key: Key,
+    path: &Path,
+    guard: &Guard,
+    sending: &Semaphore,
+    watch: &Watch<'_>,
+) -> Result<Put> {
+    if exists(store, &key).await? {
+        return Ok(Put::Exists);
     }
     let mut file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len() as usize;
     if size <= PART {
+        // Read only once it may be sent, so that waiting holds no memory.
+        let _turn = sending.acquire().await?;
         let mut bytes = Vec::with_capacity(size);
         file.read_to_end(&mut bytes).await?;
-        let options = PutOptions {
-            mode: PutMode::Create,
-            ..Default::default()
-        };
-        return match store.put_opts(&key, bytes.into(), options).await {
-            Ok(put) => {
-                watch(Step::Moved(size as u64));
-                Ok(Put::Stored(tag(put.e_tag)))
+        let bytes = PutPayload::from(bytes);
+        if guard.conditional.load(Ordering::Relaxed) {
+            let options = PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            };
+            let refused = match store.put_opts(&key, bytes.clone(), options).await {
+                Ok(put) => {
+                    watch(Step::Moved(size as u64));
+                    return Ok(Put::Stored(tag(put.e_tag)));
+                }
+                // Taken, the store says - if it is right about that.
+                Err(object_store::Error::AlreadyExists { source, .. }) => {
+                    if exists(store, &key).await? {
+                        return Ok(Put::Exists);
+                    }
+                    format!("it answered that {key} is taken, and it is not: {source}")
+                }
+                Err(e) => e.to_string(),
+            };
+            // Without the condition, which is what a store that ignores it
+            // does anyway. If that fails too, the condition was not the
+            // trouble.
+            let put = store.put(&key, bytes).await?;
+            if guard.conditional.swap(false, Ordering::Relaxed) {
+                *guard.note.lock().expect("note") = Some(format!(
+                    "the store refuses uploads sent only if the name is free ({refused}); \
+                     sending them without - every name is still asked about first"
+                ));
             }
-            Err(object_store::Error::AlreadyExists { .. }) => Ok(Put::Exists),
-            Err(e) => Err(e.into()),
-        };
+            watch(Step::Moved(size as u64));
+            return Ok(Put::Stored(tag(put.e_tag)));
+        }
+        let put = store.put(&key, bytes).await?;
+        watch(Step::Moved(size as u64));
+        return Ok(Put::Stored(tag(put.e_tag)));
     }
-    let mut upload = WriteMultipart::new_with_chunk_size(store.put_multipart(&key).await?, PART);
-    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut upload = store.put_multipart(&key).await?;
+    match upload_parts(upload.as_mut(), &mut file, sending, watch).await {
+        Ok(put) => Ok(Put::Stored(tag(put.e_tag))),
+        Err(e) => {
+            // Parts left behind take space a store charges for and that
+            // nothing would ever free.
+            if let Err(abort) = upload.abort().await {
+                return Err(e.context(format!("and abandoning the upload failed: {abort}")));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Uploads a file in parts of [`PART`] bytes - all the same size but the
+/// last, as some stores require - up to [`PARTS`] at once. A part counts as
+/// moved once the store has confirmed it.
+async fn upload_parts(
+    upload: &mut dyn MultipartUpload,
+    file: &mut tokio::fs::File,
+    sending: &Semaphore,
+    watch: &Watch<'_>,
+) -> Result<PutResult> {
+    let mut in_flight = FuturesUnordered::new();
     loop {
-        let n = file.read(&mut buffer).await?;
-        if n == 0 {
+        while in_flight.len() >= PARTS {
+            let sent: u64 = in_flight.next().await.expect("parts in flight")?;
+            watch(Step::Moved(sent));
+        }
+        // Read only once it may be sent, so that waiting holds no memory.
+        // The parts already sent are only carried forward while they are
+        // polled, so they are waited on together with the turn: otherwise
+        // files waiting for a turn would hold every turn with parts that
+        // never go out.
+        let turn = loop {
+            if in_flight.is_empty() {
+                break sending.acquire().await?;
+            }
+            let turn = std::pin::pin!(sending.acquire());
+            match future::select(turn, in_flight.next()).await {
+                Either::Left((turn, _)) => break turn?,
+                Either::Right((sent, _)) => watch(Step::Moved(sent.expect("parts in flight")?)),
+            }
+        };
+        let mut part = Vec::with_capacity(PART);
+        while part.len() < PART {
+            let n = (&mut *file)
+                .take((PART - part.len()) as u64)
+                .read_to_end(&mut part)
+                .await?;
+            if n == 0 {
+                break;
+            }
+        }
+        if part.is_empty() {
             break;
         }
-        upload.wait_for_capacity(4).await?;
-        upload.write(&buffer[..n]);
-        watch(Step::Moved(n as u64));
+        let size = part.len() as u64;
+        let put = upload.put_part(PutPayload::from(part));
+        in_flight.push(async move {
+            let _turn = turn;
+            put.await.map(|()| size)
+        });
     }
-    Ok(Put::Stored(tag(upload.finish().await?.e_tag)))
+    while let Some(sent) = in_flight.next().await {
+        watch(Step::Moved(sent?));
+    }
+    Ok(upload.complete().await?)
+}
+
+async fn exists(store: &AmazonS3, key: &Key) -> Result<bool> {
+    match store.head(key).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn download_one(store: &AmazonS3, key: Key, path: &Path, watch: &Watch<'_>) -> Result<()> {
@@ -375,7 +566,7 @@ impl Objects for S3 {
         };
         let strip = self.prefix.len();
         self.runtime.block_on(async {
-            let mut found = self.store.list(at.as_ref()).try_chunks(LIST_BATCH);
+            let mut found = self.fetcher.list(at.as_ref()).try_chunks(LIST_BATCH);
             while let Some(metas) = found.next().await {
                 let metas = metas.map_err(|e| e.1)?;
                 each(
@@ -398,7 +589,7 @@ impl Objects for S3 {
     fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
         let key = self.key(key)?;
         self.runtime.block_on(async {
-            match self.store.get(&key).await {
+            match self.fetcher.get(&key).await {
                 Ok(found) => Ok(Some(found.bytes().await?.to_vec())),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
                 Err(e) => Err(e.into()),
@@ -409,7 +600,7 @@ impl Objects for S3 {
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()> {
         let key = self.key(key)?;
         self.runtime.block_on(async {
-            self.store.put(&key, bytes.into()).await?;
+            self.sender.put(&key, bytes.into()).await?;
             Ok(())
         })
     }
@@ -417,7 +608,7 @@ impl Objects for S3 {
     fn head(&mut self, key: &str) -> Result<Option<(u64, Option<String>)>> {
         let key = self.key(key)?;
         self.runtime.block_on(async {
-            match self.store.head(&key).await {
+            match self.fetcher.head(&key).await {
                 Ok(meta) => Ok(Some((meta.size, tag(meta.e_tag)))),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
                 Err(e) => Err(e.into()),
@@ -426,7 +617,8 @@ impl Objects for S3 {
     }
 
     fn upload(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<Vec<Put>> {
-        let store = &self.store;
+        let store = &self.sender;
+        let (guard, sending) = (&self.guard, &self.sending);
         let jobs: Vec<_> = files
             .iter()
             .enumerate()
@@ -436,7 +628,7 @@ impl Objects for S3 {
             stream::iter(jobs)
                 .map(|(index, key, path)| async move {
                     watch(Step::Started(index));
-                    let put = upload_one(store, key, path, watch)
+                    let put = upload_one(store, key, path, guard, sending, watch)
                         .await
                         .with_context(|| format!("uploading {}", path.display()))?;
                     watch(Step::Finished(index));
@@ -450,7 +642,7 @@ impl Objects for S3 {
     }
 
     fn download(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<()> {
-        let store = &self.store;
+        let store = &self.fetcher;
         let jobs: Vec<_> = files
             .iter()
             .enumerate()
@@ -471,8 +663,12 @@ impl Objects for S3 {
         )
     }
 
+    fn note(&mut self) -> Option<String> {
+        self.guard.note.lock().expect("note").take()
+    }
+
     fn digest(&mut self, keys: &[String], watch: &Watch) -> Result<Vec<Option<BlobId>>> {
-        let store = &self.store;
+        let store = &self.fetcher;
         let jobs: Vec<_> = keys
             .iter()
             .enumerate()

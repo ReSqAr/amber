@@ -71,16 +71,77 @@ the store gives an upload is recorded with the blob; a store gives an object
 a new one when it is replaced, so `fsck` of the store notices anything
 written over behind amber's back.
 
-Stores differ here. VersityGW honours "only if absent"; rclone's S3 server
-ignores it and writes over. [`tests/s3_probe.rs`](tests/s3_probe.rs) checks
-a real endpoint - tags consistent between upload, lookup and listing, and
-exactly one of 16 simultaneous uploads to a name let in - and should be run
-against Hetzner before relying on it:
+**What a store has to support is the plain core of S3.** Providers differ
+in everything beyond it, so amber requires only:
+
+- requests signed with SigV4, sent path-style to the endpoint
+  (`https://fsn1.your-objectstorage.com/bucket/key`);
+- `PutObject`, and multipart upload (`CreateMultipartUpload`, `UploadPart`
+  in parts of 8 MiB, `CompleteMultipartUpload`; `AbortMultipartUpload` when
+  an upload fails) for files over 8 MiB;
+- `HeadObject` giving the size, `GetObject` with `Range` (an interrupted
+  download goes on from where it broke off; the ETag is compared by amber,
+  no conditional header is sent), `ListObjectsV2` by prefix, page by page.
+
+Nothing is deleted, copied or written over - the log's segments and the
+store's id are written once under names of their own - so versioning,
+object lock, `CopyObject` and `DeleteObject` are never needed, and nor are
+checksum headers or conditional requests.
+
+Two things are used where a store has them, and amber copes without:
+
+- **"Only if absent"** (`If-None-Match: *`) on uploads that fit one
+  request. A store honours it (VersityGW, SeaweedFS), ignores it and writes
+  over (rclone's S3 server), or refuses the request. Refused once, amber
+  says so - `hetzner: the store refuses uploads sent only if the name is
+  free (...); sending them without` - and sends uploads without it from
+  then on. Every name is still asked about first either way.
+- **ETags.** If a store gives an object one tag on upload and another in
+  listings, the first `fsck` of the store reads each such object back once:
+  unchanged content keeps its blob and the listed tag is recorded; only
+  different content is reported lost. A store with no tags at all is
+  checked by size, and `fsck --deep` reads everything.
+
+**Hetzner, as far as it could be checked.** Its documentation could not be
+opened from where this was written; what follows comes from search results
+quoting it. Hetzner describes the service as S3-compatible with SigV4, and
+its list of supported actions marks conditional writes as unsupported on
+versioned buckets - which amber copes with as above. Its limits are far from
+what amber asks: 750 requests a second per IP and per bucket, 256 parallel
+connections per IP, 10 Gbit/s per bucket, parts of up to 5 GB and 10,000 of
+them, 50 million objects per bucket; amber keeps at most 16 requests with
+data and 16 lookups going at once. When Hetzner throttles it answers 503,
+which amber retries. Not documented anywhere found: whether path-style
+requests work (a third-party plugin for Hetzner uses them by default) and
+what its ETags look like. Both, and everything in the list above, are what
+[`tests/s3_probe.rs`](tests/s3_probe.rs) checks against a real endpoint. It
+fails only on what amber requires and prints the rest as notes:
 
 ```text
 AMBER_PROBE_REPO=~/photos AMBER_PROBE_REMOTE=hetzner \
   cargo test --release -p amber-next --test s3_probe -- --ignored --nocapture
 ```
+
+VersityGW and SeaweedFS pass with no notes; rclone's S3 server passes with
+a note that it writes over; a proxy that refuses `If-None-Match` with 400 or
+501 passes with a note saying so.
+
+**Slow and unsteady lines.** At most 16 requests carrying data are under
+way at once, files and parts together, and a part is read from disk only
+once it may be sent - so at most 128 MiB is in flight and in memory. Each
+such request may take 10 minutes, which is enough down to an uplink of
+about 2 Mbit/s. A download has no time limit; it fails only when nothing
+arrives for 60 s, and then goes on by range. A request that fails is tried
+again for up to 12 minutes, the pause between tries growing to 30 s, so a
+line dropping or a router restarting is waited out; a store that cannot be
+reached at all, or that refuses the keys, is reported at once when the
+command starts.
+
+An upload cut short by an error aborts its multipart upload. One cut short
+by Ctrl-C or a power cut leaves its parts in the store, where Hetzner
+counts them as stored data; amber deletes nothing, so a lifecycle rule on
+the bucket that aborts incomplete multipart uploads after a few days
+(`AbortIncompleteMultipartUpload`) is worth setting.
 
 **The keys to a bucket stay on the machine.** They are read from
 `~/.config/amber/remotes.toml` (`$XDG_CONFIG_HOME` is honoured), one section
@@ -152,6 +213,15 @@ second repository in 4.7 s with byte-identical trees. The [soak test](soak/READM
 has since run both the S3 backend (against VersityGW) and the wire protocol
 over real SSH. Neither has been run against a real provider or over a real
 network.
+
+Through a proxy holding the line to 1 MB/s in each direction (in front of
+`rclone serve s3`): 8 files of 24 MB pushed in 192 s - the full line, never
+more than 17 connections, 168 MB peak memory - and pulled into a new
+repository in 192 s at 21 MB, byte-identical; 4 files of 24 MB pushed in
+131 s with the line cut for 15 s in the middle, then read back intact by
+`fsck --deep`. Before this work, 4 files of 40 MB failed over the same
+line: every request was held to 30 s in all, and with no cap on parts
+across files each part got too little of the line to make it in time.
 
 ### Memory
 
@@ -292,7 +362,8 @@ afterwards. An interrupted run keeps what it found.
 - Conversion of an existing repository or rclone store in place; see
   "Moving an existing collection over" for what replaces it.
 - Windows, by decision.
-- A run against a real S3 provider, and one at 400 GB. The soak test has
+- A run against a real S3 provider, and one at 400 GB. The probe above is
+  the first thing to run against Hetzner. The soak test has
   been run at 5 GB against a local S3 server and real SSH; pointing it at
   Hetzner Object Storage is a matter of four settings
   ([`soak/README.md`](soak/README.md)).
@@ -302,9 +373,9 @@ afterwards. An interrupted run keeps what it found.
 - Resuming inside a large file. An interrupted transfer repeats the blobs
   that were in flight, not the ones that arrived.
 - Complete protection against two repositories uploading different content
-  under the same new name at the same moment, on a store that ignores "only
-  if absent", or for a file over 8 MB (multipart uploads are not sent
-  conditionally). Then one upload can still replace the other; the loser's
+  under the same new name at the same moment, on a store that ignores or
+  refuses "only if absent", or for a file over 8 MB (multipart uploads are
+  not sent conditionally). Then one upload can still replace the other; the loser's
   recorded ETag no longer matches, so `fsck` of the store reports its blob
   lost and the next `push` uploads it again beside the winner.
 - Compaction and compression of a store's log segments (about 100 bytes per

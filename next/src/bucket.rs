@@ -376,6 +376,9 @@ impl Remote for Bucket {
                 .map(|(w, name)| (name.clone(), from.blob_path(&w.blob)))
                 .collect();
             let puts = self.objects.upload(&files, &watching(&from.ui, batch))?;
+            if let Some(note) = self.objects.note() {
+                from.ui.print(&format!("{}: {note}", self.info.name));
+            }
 
             let mut events = Vec::with_capacity(batch.len() + 1);
             self.introduce(from, &mut events)?;
@@ -464,67 +467,133 @@ impl Remote for Bucket {
             })?;
         }
         let objects = &mut self.objects;
+        let mut retagged = 0u64;
         local.store.blobs_of(&me, &mut |recorded| {
             let names: Vec<Vec<u8>> = recorded
                 .iter()
                 .map(|(_, state)| key(state.at.as_ref().map_or("", |at| &at.name)))
                 .collect();
             let listed = local.store.scratch_get(&names)?;
-            // What is wrong with each, if anything.
-            let mut wrong: Vec<Option<&str>> = recorded
+            let mut verdicts: Vec<Verdict> = recorded
                 .iter()
                 .zip(listed)
                 .map(|((_, state), listed)| {
                     let (Some(at), Some(listed)) = (&state.at, listed) else {
-                        return Some("missing");
+                        return Verdict::Missing;
                     };
                     let (size, tag) = listed.split_at(8);
-                    let same_tag = match &at.tag {
-                        Some(recorded) if !tag.is_empty() => recorded.as_bytes() == tag,
-                        _ => true,
-                    };
-                    (size != state.size.to_be_bytes() || !same_tag).then_some("altered")
+                    if size != state.size.to_be_bytes() {
+                        return Verdict::Altered;
+                    }
+                    let tag = String::from_utf8_lossy(tag).into_owned();
+                    match &at.tag {
+                        Some(recorded) if !tag.is_empty() && *recorded != tag => {
+                            Verdict::Retagged(tag)
+                        }
+                        _ => Verdict::Sound,
+                    }
                 })
                 .collect();
-            if deep {
-                let sound: Vec<usize> = (0..recorded.len())
-                    .filter(|i| wrong[*i].is_none())
-                    .collect();
-                let sizes: Vec<u64> = sound.iter().map(|i| recorded[*i].1.size).collect();
-                let keys: Vec<String> = sound
-                    .iter()
-                    .filter_map(|i| recorded[*i].1.at.as_ref().map(|at| at.name.clone()))
-                    .collect();
-                let watch = watching_named(&local.ui, &keys, &sizes);
-                let found = objects.digest(&keys, &watch)?;
-                for (i, found) in sound.into_iter().zip(found) {
-                    if found != Some(recorded[i].0) {
-                        wrong[i] = Some("corrupted");
+
+            // A new tag means the object may have been replaced - or that the
+            // store words its tags differently from one answer to the next.
+            // Only its content can tell, so it is read; so is everything,
+            // with `deep`.
+            let read: Vec<usize> = (0..recorded.len())
+                .filter(|i| match verdicts[*i] {
+                    Verdict::Retagged(_) => true,
+                    Verdict::Sound => deep,
+                    _ => false,
+                })
+                .collect();
+            let sizes: Vec<u64> = read.iter().map(|i| recorded[*i].1.size).collect();
+            let keys: Vec<String> = read
+                .iter()
+                .map(|i| {
+                    recorded[*i]
+                        .1
+                        .at
+                        .as_ref()
+                        .map_or(String::new(), |at| at.name.clone())
+                })
+                .collect();
+            let watch = watching_named(&local.ui, &keys, &sizes);
+            let found = objects.digest(&keys, &watch)?;
+
+            let mut events = Vec::new();
+            for (i, found) in read.into_iter().zip(found) {
+                let (blob, state) = &recorded[i];
+                let intact = found == Some(*blob);
+                match std::mem::replace(&mut verdicts[i], Verdict::Sound) {
+                    Verdict::Retagged(tag) if intact => {
+                        let at = state.at.as_ref().expect("listed under its name");
+                        local.ui.log(|| {
+                            format!("{} has a new tag, {tag}, and is still {blob}", at.name)
+                        });
+                        retagged += 1;
+                        events.push(Event::Blob {
+                            repo: me,
+                            blob: *blob,
+                            size: state.size,
+                            present: true,
+                            at: Some(Place {
+                                name: at.name.clone(),
+                                tag: Some(tag),
+                            }),
+                        });
                     }
+                    Verdict::Retagged(_) => verdicts[i] = Verdict::Altered,
+                    _ if !intact => verdicts[i] = Verdict::Corrupted,
+                    _ => {}
                 }
             }
-            let mut gone = Vec::new();
-            for ((blob, state), wrong) in recorded.iter().zip(wrong) {
-                if let Some(wrong) = wrong {
-                    let name = state.at.as_ref().map_or("", |at| &at.name);
-                    local.ui.print(&format!("blob {wrong} {blob} {name}"));
-                    gone.push(Event::Blob {
-                        repo: me,
-                        blob: *blob,
-                        size: state.size,
-                        present: false,
-                        at: state.at.clone(),
-                    });
-                }
+            for ((blob, state), verdict) in recorded.iter().zip(&verdicts) {
+                let wrong = match verdict {
+                    Verdict::Missing => "missing",
+                    Verdict::Altered => "altered",
+                    Verdict::Corrupted => "corrupted",
+                    Verdict::Sound | Verdict::Retagged(_) => continue,
+                };
+                let name = state.at.as_ref().map_or("", |at| &at.name);
+                local.ui.print(&format!("blob {wrong} {blob} {name}"));
+                lost += 1;
+                events.push(Event::Blob {
+                    repo: me,
+                    blob: *blob,
+                    size: state.size,
+                    present: false,
+                    at: state.at.clone(),
+                });
             }
             checked += recorded.len() as u64;
-            lost += gone.len() as u64;
-            local.store.append(gone, &[])
+            local.store.append(events, &[])
         })?;
+        match retagged {
+            0 => {}
+            1 => local
+                .ui
+                .print("1 object had a new tag but unchanged content; its tag was updated"),
+            n => local.ui.print(&format!(
+                "{n} objects had a new tag but unchanged content; their tags were updated"
+            )),
+        }
         local.ui.done();
         local.store.scratch_clear()?;
         Ok((checked, lost))
     }
+}
+
+/// What a check of a store makes of a blob.
+enum Verdict {
+    Sound,
+    /// Not listed under its name.
+    Missing,
+    /// Listed at another size, or read back as other content.
+    Altered,
+    /// Read back as content that is not the blob.
+    Corrupted,
+    /// Listed under another tag than it went up with: to be read back.
+    Retagged(String),
 }
 
 /// Shows a transfer of `batch` as it goes: bytes as they move, a line for

@@ -8,6 +8,11 @@
 //!   cargo test --release -p amber-next --test s3_probe -- --ignored --nocapture
 //! ```
 //!
+//! It fails only if the store lacks something amber requires: uploads in one
+//! request and in parts, lookups, listings and reads that give back what was
+//! sent. What amber copes with either way - tags that differ between calls,
+//! `If-None-Match` ignored or refused - it prints as notes.
+//!
 //! It writes a few small objects and one of 9 MB under `.amb/probe/<time>/`
 //! in the store and leaves them there - amber deletes nothing.
 
@@ -45,47 +50,84 @@ fn what_amber_relies_on_from_this_store() {
         path
     };
     let quiet = |_| {};
+    // What the store does that amber copes with either way.
+    let mut noted: Vec<String> = Vec::new();
 
-    // An object is listed and looked up under the tag its upload was given,
-    // whether it went up in one request or in parts.
+    // Required: an upload in one request and one in parts of 8 MiB, each
+    // looked up, listed and read back as it was sent.
     let big: Vec<u8> = (0..9 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let mut untagged = false;
+    let mut refused = false;
     for (name, content) in [("small", &b"small"[..]), ("big", &big[..])] {
         let key = format!("{base}/{name}");
         let put = s3.upload(&[(key.clone(), file(name, content))], &quiet);
         let Put::Stored(tag) = put.unwrap().remove(0) else {
             panic!("{key} was taken before it was ever written");
         };
+        if let Some(note) = s3.note() {
+            refused = true;
+            noted.push(note);
+        }
         let (size, head_tag) = s3.head(&key).unwrap().expect("just uploaded");
-        assert_eq!(size, content.len() as u64);
+        assert_eq!(
+            size,
+            content.len() as u64,
+            "{name}: lookup gives another size"
+        );
         let mut listed = Vec::new();
         s3.list(&format!("{base}/"), &mut |found| {
             listed.extend(found);
             Ok(())
         })
         .unwrap();
-        let listed_tag = listed.into_iter().find(|(k, _, _)| *k == key).unwrap().2;
+        let (_, listed_size, listed_tag) = listed
+            .into_iter()
+            .find(|(k, _, _)| *k == key)
+            .unwrap_or_else(|| panic!("{name}: not listed"));
+        assert_eq!(
+            listed_size,
+            content.len() as u64,
+            "{name}: listed with another size"
+        );
+        let read = s3.digest(std::slice::from_ref(&key), &quiet).unwrap()[0];
+        assert_eq!(
+            read,
+            Some(hash_file(&dir.path().join(name)).unwrap().0),
+            "{name}: read back other content"
+        );
         println!(
             "{name}: tag on upload {tag:?}, on lookup {head_tag:?}, in listing {listed_tag:?}"
         );
-        if tag.is_none() {
-            println!("  no tag: a replaced object is noticed by its size alone");
-        } else {
-            assert_eq!(tag, head_tag, "{name}: lookup gives another tag");
-            assert_eq!(tag, listed_tag, "{name}: listing gives another tag");
+        if tag.is_none() || listed_tag.is_none() {
+            untagged = true;
+        } else if tag != listed_tag || head_tag != listed_tag {
+            noted.push(format!(
+                "{name}: the store gives an object different tags on upload, lookup and \
+                 listing; the first fsck of the store reads each such object back once \
+                 and keeps the listed tag"
+            ));
         }
-        let read = s3.digest(&[key], &quiet).unwrap()[0];
-        assert_eq!(read, Some(hash_file(&dir.path().join(name)).unwrap().0));
+    }
+    if untagged {
+        noted.push(
+            "the store gives no tags: fsck notices a replaced object by its size alone \
+             (fsck --deep reads everything), and an interrupted download starts over"
+                .into(),
+        );
     }
 
-    // A taken name is never written over.
+    // Required: a taken name is found when asked about, and left alone.
     let key = format!("{base}/small");
     let again = s3
-        .upload(&[(key, file("other", b"other"))], &quiet)
+        .upload(&[(key.clone(), file("other", b"other"))], &quiet)
         .unwrap();
-    assert_eq!(again, [Put::Exists]);
+    assert_eq!(again, [Put::Exists], "a taken name was not found");
+    let held = s3.digest(&[key], &quiet).unwrap()[0];
+    assert_eq!(held, Some(hash_file(&dir.path().join("small")).unwrap().0));
 
-    // Many uploads to one free name at the same moment: the store has to
-    // let exactly one of them in.
+    // Not required: many uploads to one free name at the same moment. Each
+    // asks first and finds the name free; a store that honours
+    // `If-None-Match: *` lets exactly one of them in.
     let key = format!("{base}/race");
     let racers: Vec<(String, PathBuf)> = (0..16)
         .map(|i| {
@@ -96,6 +138,10 @@ fn what_amber_relies_on_from_this_store() {
         })
         .collect();
     let puts = s3.upload(&racers, &quiet).unwrap();
+    if let Some(note) = s3.note() {
+        refused = true;
+        noted.push(note);
+    }
     let winners: Vec<usize> = (0..puts.len())
         .filter(|i| matches!(puts[*i], Put::Stored(_)))
         .collect();
@@ -104,13 +150,32 @@ fn what_amber_relies_on_from_this_store() {
         winners.len(),
         racers.len()
     );
-    assert_eq!(
-        winners.len(),
-        1,
-        "the store wrote over a name it already held - it ignores If-None-Match, so two \
-         repositories uploading to the same new name at the same moment can lose one \
-         upload until fsck of the store notices"
-    );
+    assert!(!winners.is_empty(), "no upload to a free name went in");
+    // Whatever the store does, the name holds one upload whole.
     let held = s3.digest(&[key], &quiet).unwrap()[0];
-    assert_eq!(held, Some(hash_file(&racers[winners[0]].1).unwrap().0));
+    assert!(
+        winners
+            .iter()
+            .any(|w| held == Some(hash_file(&racers[*w].1).unwrap().0)),
+        "the name holds none of the uploads that went in"
+    );
+    if winners.len() > 1 {
+        noted.push(format!(
+            "{}: two repositories uploading to the same new name at the same moment can \
+             lose one upload, which fsck of the store notices by the tag",
+            if refused {
+                "uploads go without If-None-Match"
+            } else {
+                "the store ignores If-None-Match and writes over a name it holds"
+            }
+        ));
+    }
+
+    println!("\neverything amber requires works");
+    if noted.is_empty() {
+        println!("and the store honours If-None-Match and gives consistent tags");
+    }
+    for note in noted {
+        println!("note: {note}");
+    }
 }

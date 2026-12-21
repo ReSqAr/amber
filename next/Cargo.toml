@@ -21,7 +21,7 @@ postcard = { version = "1", features = ["use-std"] }
 reflink-copy = "0"
 rocksdb = "0"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 
