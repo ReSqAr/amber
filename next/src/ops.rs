@@ -322,9 +322,10 @@ pub fn orphaned(repo: &Repo, each: &mut Orphan) -> Result<()> {
 /// were checked and how many of them were lost.
 pub fn fsck(repo: &Repo) -> Result<(u64, u64)> {
     let me = repo.id();
-    repo.ui.phase("checking", Unit::Bytes);
+    repo.ui.phase("reading every blob", Unit::Bytes);
     repo.store.blobs_of(&me, &mut |blobs| {
-        repo.ui.grow(blobs.iter().map(|(_, s)| s.size).sum());
+        repo.ui
+            .grow(blobs.len() as u64, blobs.iter().map(|(_, s)| s.size).sum());
         Ok(())
     })?;
 
@@ -333,6 +334,7 @@ pub fn fsck(repo: &Repo) -> Result<(u64, u64)> {
         let found = Mutex::new(Vec::new());
         parallel(num_cpus::get(), &blobs, |(blob, state)| {
             let path = repo.blob_path(blob);
+            let _named = repo.ui.named(state.size, || blob.to_string());
             let problem = match hash_file(&path) {
                 Ok((actual, _)) if actual == *blob => None,
                 Ok(_) => Some("blob corrupted"),
@@ -458,7 +460,10 @@ pub fn assimilate(repo: &Repo, source: &Path) -> Result<Assimilated> {
         repo.store.scratch_put(&counts)
     })?;
 
-    repo.ui.phase("assimilating", Unit::Bytes);
+    repo.ui.phase(
+        &format!("taking content from {}", source.display()),
+        Unit::Bytes,
+    );
     let search = Mutex::new(search);
     let look_at = |(path, size): &(PathBuf, u64)| -> Result<()> {
         let of_this_size = wanted_at(repo, &[*size])?[0];
@@ -473,6 +478,7 @@ pub fn assimilate(repo: &Repo, source: &Path) -> Result<Assimilated> {
             worth
         };
         if worth_reading {
+            let _named = repo.ui.named(*size, || path.display().to_string());
             let (blob, read) = hash_file(path)?;
             let claimed = {
                 let mut s = search.lock().expect("search");
@@ -546,7 +552,8 @@ pub fn assimilate(repo: &Repo, source: &Path) -> Result<Assimilated> {
                 !again.contains(&(index - 1))
             });
 
-            repo.ui.grow(files.iter().map(|(_, size)| size).sum());
+            repo.ui
+                .grow(files.len() as u64, files.iter().map(|(_, size)| size).sum());
             parallel(num_cpus::get(), files, look_at)?;
             files.clear();
             Ok(())

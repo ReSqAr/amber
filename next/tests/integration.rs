@@ -60,14 +60,16 @@ fn tree(repo: &Repo) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Every file under a directory and its content.
+/// Every file under a directory and its content, but for amber's own.
 fn tree_of(root: &Path) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            if path.ends_with(".amb") {
+                // A store's own records, not its files.
+            } else if path.is_dir() {
                 stack.push(path);
             } else {
                 let name = path.strip_prefix(root).unwrap().display().to_string();
@@ -506,6 +508,69 @@ fn a_store_never_overwrites_and_never_moves_what_it_holds() {
 }
 
 #[test]
+fn a_name_someone_else_took_in_a_store_is_left_alone() {
+    let (a_dir, a) = init("a");
+    let (_c_dir, c) = init("c");
+    let store_dir = TempDir::new().unwrap();
+    let stored = store_dir.path().join("store");
+    let spec = Spec::Dir(stored.display().to_string());
+    let mut store = remote::connect(&spec, "store", &NOBODY).unwrap();
+
+    // Before anything is recorded, one name is taken by other content - a
+    // repository this one has not heard from, or a file put there by hand -
+    // and one by this very content, as an upload cut short before it was
+    // recorded would leave it.
+    fs::write(stored.join("one.txt"), "not ours").unwrap();
+    fs::write(stored.join("two.txt"), "two").unwrap();
+    write(a_dir.path(), "one.txt", "one");
+    write(a_dir.path(), "two.txt", "two");
+    add(&a);
+    assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 2);
+
+    assert_eq!(
+        fs::read_to_string(stored.join("one.txt")).unwrap(),
+        "not ours"
+    );
+    let objects = tree_of(&stored);
+    let ours: Vec<_> = objects
+        .iter()
+        .filter(|(name, content)| name.starts_with("one.") && *content == "one")
+        .collect();
+    assert_eq!(ours.len(), 1, "{objects:?}");
+    assert_eq!(objects["two.txt"], "two");
+    assert!(
+        !objects
+            .keys()
+            .any(|n| n.starts_with("two.") && n != "two.txt")
+    );
+
+    assert_eq!(store.verify(&a, true).unwrap(), (2, 0));
+    remote::pull(&c, store.as_mut(), &[]).unwrap();
+    assert_eq!(tree(&c), tree(&a));
+}
+
+#[test]
+fn a_deep_check_of_a_store_reads_what_it_holds() {
+    let (a_dir, a) = init("a");
+    let store_dir = TempDir::new().unwrap();
+    let stored = store_dir.path().join("store");
+    let spec = Spec::Dir(stored.display().to_string());
+    let mut store = remote::connect(&spec, "store", &NOBODY).unwrap();
+    write(a_dir.path(), "one.txt", "one");
+    write(a_dir.path(), "two.txt", "two");
+    add(&a);
+    remote::push(&a, store.as_mut(), &[]).unwrap();
+    assert_eq!(store.verify(&a, true).unwrap(), (2, 0));
+
+    // Same name, same size, other content: a listing cannot tell.
+    fs::remove_file(stored.join("one.txt")).unwrap();
+    fs::write(stored.join("one.txt"), "eno").unwrap();
+    assert_eq!(store.verify(&a, false).unwrap(), (2, 0));
+    assert_eq!(store.verify(&a, true).unwrap(), (2, 1));
+    assert_eq!(store.verify(&a, true).unwrap(), (1, 0));
+}
+
+#[test]
 fn names_a_store_cannot_hold_are_escaped() {
     assert_eq!(
         store_name("2019/Grüße 05.jpg".as_bytes()),
@@ -533,7 +598,7 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
     add(&a);
     remote::push(&a, store.as_mut(), &[]).unwrap();
     assert_eq!(ops::fsck(&a).unwrap(), (2, 0));
-    assert_eq!(store.verify(&a).unwrap(), (2, 0));
+    assert_eq!(store.verify(&a, false).unwrap(), (2, 0));
 
     // One blob rots in the repository, one object disappears from the store.
     let blob = a.store.files(b"one.txt").next().unwrap().unwrap().1.blob;
@@ -547,7 +612,7 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
 
     assert_eq!(ops::fsck(&a).unwrap(), (2, 1));
     assert_eq!(ops::fsck(&a).unwrap(), (1, 0));
-    assert_eq!(store.verify(&a).unwrap(), (2, 1));
+    assert_eq!(store.verify(&a, false).unwrap(), (2, 1));
 
     // Each side can make the other whole again.
     fs::remove_file(a_dir.path().join("one.txt")).unwrap();
@@ -558,7 +623,7 @@ fn fsck_finds_what_was_lost_and_a_store_is_checked_by_listing() {
         "one"
     );
     assert_eq!(remote::push(&a, store.as_mut(), &[]).unwrap(), 1);
-    assert_eq!(store.verify(&a).unwrap(), (2, 0));
+    assert_eq!(store.verify(&a, false).unwrap(), (2, 0));
 }
 
 #[test]

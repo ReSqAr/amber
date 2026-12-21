@@ -48,8 +48,10 @@ pub trait Remote {
     /// left to the caller.
     fn fetch_blobs(&mut self, into: &Repo, blobs: &[Wanted]) -> Result<()>;
     /// Checks that the remote still holds what it is recorded as holding,
-    /// and records what it has lost. Returns (checked, lost).
-    fn verify(&mut self, local: &Repo) -> Result<(u64, u64)>;
+    /// and records what it has lost. A repository reads every blob it has;
+    /// a store is taken at its listing unless `deep`, which reads every
+    /// object. Returns (checked, lost).
+    fn verify(&mut self, local: &Repo, deep: bool) -> Result<(u64, u64)>;
 }
 
 /// How to reach a remote.
@@ -125,6 +127,7 @@ impl Remote for Repo {
 
     fn send_blobs(&mut self, from: &Repo, blobs: &[Wanted]) -> Result<()> {
         parallel(TRANSFERS, blobs, |w| {
+            let _named = from.ui.named(w.size, || display(&w.path).to_string());
             self.blobs
                 .ingest_path(&w.blob, w.size, &from.blob_path(&w.blob))?;
             from.ui.inc(w.size);
@@ -135,6 +138,7 @@ impl Remote for Repo {
 
     fn fetch_blobs(&mut self, into: &Repo, blobs: &[Wanted]) -> Result<()> {
         parallel(TRANSFERS, blobs, |w| {
+            let _named = into.ui.named(w.size, || display(&w.path).to_string());
             into.blobs
                 .ingest_path(&w.blob, w.size, &self.blob_path(&w.blob))?;
             into.ui.inc(w.size);
@@ -142,7 +146,7 @@ impl Remote for Repo {
         })
     }
 
-    fn verify(&mut self, _local: &Repo) -> Result<(u64, u64)> {
+    fn verify(&mut self, _local: &Repo, _deep: bool) -> Result<(u64, u64)> {
         crate::ops::fsck(self)
     }
 }
@@ -222,7 +226,9 @@ fn transferable(
         if chunk.is_empty() {
             return Ok(());
         }
-        local.ui.grow(chunk.iter().map(|w| w.size).sum());
+        local
+            .ui
+            .grow(chunk.len() as u64, chunk.iter().map(|w| w.size).sum());
         for w in &chunk {
             local
                 .ui
@@ -254,8 +260,11 @@ fn transferable(
 /// Sends the remote every blob it lacks. Returns how many.
 pub fn push(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<u64> {
     sync(local, remote)?;
-    let there = remote.info()?.id;
-    local.ui.phase("sending", Unit::Bytes);
+    let there = remote.info()?;
+    local
+        .ui
+        .phase(&format!("sending to {}", there.name), Unit::Bytes);
+    let there = there.id;
     let count = transferable(local, &local.id(), &there, paths, &mut |blobs| {
         remote.send_blobs(local, blobs)
     })?;
@@ -269,8 +278,11 @@ pub fn push(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<
 /// the files in place. Returns how many blobs.
 pub fn pull(local: &Repo, remote: &mut dyn Remote, paths: &[RelPath]) -> Result<u64> {
     sync(local, remote)?;
-    let there = remote.info()?.id;
-    local.ui.phase("fetching", Unit::Bytes);
+    let there = remote.info()?;
+    local
+        .ui
+        .phase(&format!("fetching from {}", there.name), Unit::Bytes);
+    let there = there.id;
     let count = transferable(local, &there, &local.id(), paths, &mut |blobs| {
         remote.fetch_blobs(local, blobs)?;
         local.store.append(present(local.id(), blobs), &[])
@@ -295,7 +307,7 @@ pub fn materialise(repo: &Repo) -> Result<u64> {
     repo.store.scratch_clear()?;
     let mut notes = Vec::new();
     let mut wanted = 0u64;
-    repo.ui.phase("scanning", Unit::Bytes);
+    repo.ui.phase("looking through the tree", Unit::Bytes);
     scan(repo, Mode::Status, &mut |item| {
         match (item.state, item.target) {
             (State::Missing { available: true }, target) | (State::Outdated, target) => {
@@ -312,8 +324,8 @@ pub fn materialise(repo: &Repo) -> Result<u64> {
     repo.store.scratch_put(&notes)?;
     drop(notes);
 
-    repo.ui.phase("materialising", Unit::Files);
-    repo.ui.grow(wanted);
+    repo.ui.phase("putting files in place", Unit::Files);
+    repo.ui.grow(wanted, 0);
     let mut changed = 0;
     repo.store.scratch_scan(b"m", &mut |chunk| {
         let chunk: Vec<(RelPath, Option<BlobId>)> = chunk
@@ -338,7 +350,7 @@ pub fn materialise(repo: &Repo) -> Result<u64> {
                     repo.ui.log(|| format!("removed {}", display(path)));
                 }
             }
-            repo.ui.inc(1);
+            repo.ui.file();
         }
         changed += (placed.len() + removed.len()) as u64;
         repo.store.put_seen(&placed)?;

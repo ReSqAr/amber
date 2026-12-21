@@ -17,7 +17,7 @@
 
 use crate::model::{BlobId, Entry, Info, VersionVector};
 use crate::remote::{Remote, TRANSFERS, Wanted, present};
-use crate::repo::{Blobs, Repo};
+use crate::repo::{Blobs, Repo, display};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -184,6 +184,7 @@ impl Connection {
     /// Sends the blobs `next` hands out until there are none left.
     fn send(&mut self, from: &Repo, blobs: &[Wanted], next: &AtomicUsize) -> Result<()> {
         while let Some(w) = blobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let _named = from.ui.named(w.size, || display(&w.path).to_string());
             let mut file = File::open(from.blob_path(&w.blob))?;
             self.post(&Request::PutBlob {
                 blob: w.blob,
@@ -217,6 +218,7 @@ impl Connection {
             }
             let mut failed = None;
             for w in batch {
+                let _named = into.ui.named(w.size, || display(&w.path).to_string());
                 let result = match self.read()? {
                     Response::Blob { size } => read_blob(&into.blobs, &w.blob, size, &mut self.rx),
                     Response::Error(e) => Err(anyhow!("remote: {e}")),
@@ -347,7 +349,7 @@ impl Remote for Client {
         })
     }
 
-    fn verify(&mut self, _local: &Repo) -> Result<(u64, u64)> {
+    fn verify(&mut self, _local: &Repo, _deep: bool) -> Result<(u64, u64)> {
         match self.control.call(&Request::Fsck)? {
             Response::Checked { checked, lost } => Ok((checked, lost)),
             _ => bail!("unexpected answer to Fsck"),

@@ -73,7 +73,14 @@ enum Cmd {
     /// where the filesystem allows. The directory is only read.
     Assimilate { source: PathBuf },
     /// Check that every blob is still what it should be - here, or at a remote.
-    Fsck { remote: Option<String> },
+    Fsck {
+        remote: Option<String>,
+        /// Read every object of a store and check its content, rather than
+        /// compare names, sizes and tags with what it lists. A repository
+        /// always reads everything.
+        #[arg(long)]
+        deep: bool,
+    },
     /// Exchange history with a remote and bring the tree up to date.
     Sync { remote: Option<String> },
     /// Send a remote the files it lacks.
@@ -147,7 +154,8 @@ enum Show {
 /// come across, and returns how many files are in each state.
 fn status(repo: &Repo, show: Show) -> Result<BTreeMap<&'static str, u64>> {
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
-    repo.ui.phase("checking", Unit::Bytes);
+    repo.ui
+        .phase("comparing the tree with the repository", Unit::Bytes);
     scan(repo, Mode::Status, &mut |item| {
         *counts.entry(label(item.state)).or_default() += 1;
         if show == Show::Everything || (show == Show::Changes && item.state != State::Ok) {
@@ -316,7 +324,7 @@ fn main() -> Result<()> {
         Cmd::Init { .. } | Cmd::Serve { .. } => unreachable!("handled above"),
         Cmd::Add { verbose } => {
             let mut added = 0u64;
-            repo.ui.phase("adding", Unit::Bytes);
+            repo.ui.phase("adding new files", Unit::Bytes);
             scan(&repo, Mode::Add, &mut |item| {
                 if item.added {
                     added += 1;
@@ -408,7 +416,7 @@ fn main() -> Result<()> {
             let changed = remote::materialise(&repo)?;
             say(format!("materialised {changed} files"));
         }
-        Cmd::Fsck { remote: None } => {
+        Cmd::Fsck { remote: None, .. } => {
             let (checked, _) = ops::fsck(&repo)?;
             say(format!(
                 "checked {checked} blobs in {:.2?}",
@@ -424,10 +432,13 @@ fn main() -> Result<()> {
                 }
             });
         }
-        Cmd::Fsck { remote: Some(name) } => {
+        Cmd::Fsck {
+            remote: Some(name),
+            deep,
+        } => {
             let mut remote = connect(&repo, &name)?;
             remote::sync(&repo, remote.as_mut())?;
-            let (checked, lost) = remote.verify(&repo)?;
+            let (checked, lost) = remote.verify(&repo, deep)?;
             remote::sync(&repo, remote.as_mut())?;
             say(format!(
                 "checked {checked} blobs at {name} in {:.2?}: {lost} lost",

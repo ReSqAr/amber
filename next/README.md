@@ -8,8 +8,8 @@ repository format.
 It covers `init`, `add`, `status`, `missing`, `orphaned`, `remove`, `move`,
 `fsck`, `sync`, `push`, `pull`, `remote`, `config set-name`, `serve` and
 the new `assimilate`, with
-a progress bar and a log file per run - the same commands, flags and output
-as today. About 4,000 lines, against roughly 20,000.
+a progress display and a log file per run - the same commands, flags and
+output as today. About 4,000 lines, against roughly 20,000.
 
 Two things say whether it could replace the current implementation:
 
@@ -57,6 +57,30 @@ writers need no lock. As today, a blob is fetched from where it was uploaded
 goes beside the old as `Photo.3f2a91c0.jpg`), names differing only in case
 are kept apart, and names outside a conservative ASCII set are escaped
 exactly as today (`Übersicht` becomes `--c3-9cbersicht`).
+
+**A name in a store is never written over, whoever took it.** Before an
+upload the store is asked whether the name is free. If something is there
+that this repository has not heard of - another repository got there first,
+an upload was cut short before it was recorded, a file was put there by
+hand - it is read back: if it is this very content it is taken as the
+upload, and if not it is left alone and the blob goes beside it under a
+name of its own. An upload that fits one request (8 MB) is also sent
+"only if absent" (`If-None-Match: *`), so a store that honours that refuses
+it even if someone took the name a moment after it was asked. And the ETag
+the store gives an upload is recorded with the blob; a store gives an object
+a new one when it is replaced, so `fsck` of the store notices anything
+written over behind amber's back.
+
+Stores differ here. VersityGW honours "only if absent"; rclone's S3 server
+ignores it and writes over. [`tests/s3_probe.rs`](tests/s3_probe.rs) checks
+a real endpoint - tags consistent between upload, lookup and listing, and
+exactly one of 16 simultaneous uploads to a name let in - and should be run
+against Hetzner before relying on it:
+
+```text
+AMBER_PROBE_REPO=~/photos AMBER_PROBE_REMOTE=hetzner \
+  cargo test --release -p amber-next --test s3_probe -- --ignored --nocapture
+```
 
 **The keys to a bucket stay on the machine.** They are read from
 `~/.config/amber/remotes.toml` (`$XDG_CONFIG_HOME` is honoured), one section
@@ -221,12 +245,13 @@ that was redesigned:
 What behaves differently on purpose:
 
 - **`fsck <store>` checks a store against its listing** - every blob under
-  its name, at its size - without downloading it or needing a local copy.
-  That is the adapted case (`rclone_fsck_local_no_files`: a repository
-  holding none of the blobs can still check the store). The price: content
-  of the right length that is wrong goes unnoticed until it is fetched,
-  where every blob is verified. The original "corrupted file" case passes
-  because its corruption changes the length.
+  its name, at its size and, where the store gave one, its ETag - without
+  downloading it or needing a local copy. That is the adapted case
+  (`rclone_fsck_local_no_files`: a repository holding none of the blobs can
+  still check the store). `fsck <store> --deep` reads every object back and
+  hashes it, for corruption a listing cannot show: a store that rots an
+  object in place without changing its ETag, or a directory store, which
+  has no ETags. `fsck` of a repository always reads every blob.
 - **`mv` of a directory onto a file that is in the way** leaves that one
   file alone - tracked and on disk under its old name - and moves the rest.
   Today the move is recorded and only the file on disk stays behind.
@@ -276,9 +301,16 @@ afterwards. An interrupted run keeps what it found.
 - `--transfers` and friends: the degree of parallelism is a constant.
 - Resuming inside a large file. An interrupted transfer repeats the blobs
   that were in flight, not the ones that arrived.
-- Protection against two repositories uploading different content under the
-  same new name at the same moment. The loser's blob fails verification when
-  fetched, and `fsck` of a store compares names and sizes, not content.
+- Complete protection against two repositories uploading different content
+  under the same new name at the same moment, on a store that ignores "only
+  if absent", or for a file over 8 MB (multipart uploads are not sent
+  conditionally). Then one upload can still replace the other; the loser's
+  recorded ETag no longer matches, so `fsck` of the store reports its blob
+  lost and the next `push` uploads it again beside the winner.
 - Compaction and compression of a store's log segments (about 100 bytes per
   event today).
-- The progress display is one bar per phase - no per-file lines.
+- A full-screen TUI. The progress display is one block per phase: what is
+  done and to whom (`sending to hetzner`), a bar over the bytes with the
+  files counted beside it, speed, time taken and time left, and a line for
+  each file of 1 MB or more in flight (up to 8). The log file gets a line on
+  how far the phase has come every 30 seconds.

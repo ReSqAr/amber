@@ -2,19 +2,50 @@
 //! bucket in anything that speaks the S3 protocol.
 
 use crate::credentials::S3Settings;
+use crate::model::BlobId;
 use crate::remote::TRANSFERS;
-use crate::repo::parallel;
+use crate::repo::{hash_file_watched, parallel};
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path as Key;
-use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub type Listing<'a> = dyn FnMut(Vec<(String, u64)>) -> Result<()> + 'a;
+/// A key, the size of its object, and the tag the store gives it.
+pub type Listed = (String, u64, Option<String>);
+pub type Listing<'a> = dyn FnMut(Vec<Listed>) -> Result<()> + 'a;
+
+/// What became of an upload.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Put {
+    /// The object is there now, under this tag if the store gives one.
+    Stored(Option<String>),
+    /// Something was there already. It was left alone.
+    Exists,
+}
+
+/// What a transfer of several files tells its caller as it goes. Files are
+/// referred to by their position in what was asked for.
+pub enum Step {
+    Started(usize),
+    Moved(u64),
+    Finished(usize),
+}
+pub type Watch<'a> = dyn Fn(Step) + Sync + 'a;
+
+/// A tag as the store means it, without the dressing: quotes, and the mark
+/// of a weak one.
+fn tag(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let bare = raw.trim().trim_start_matches("W/").trim_matches('"');
+    (!bare.is_empty()).then(|| bare.to_string())
+}
 
 const LIST_BATCH: usize = 1000;
 
@@ -23,11 +54,45 @@ pub trait Objects {
     /// time: a bucket can hold more names than should be kept in memory.
     fn list(&mut self, prefix: &str, each: &mut Listing) -> Result<()>;
     fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>>;
+    /// Stores `bytes` under `key`, over whatever is there.
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()>;
-    /// Stores each file under its key - several at once where that helps.
-    fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()>;
+    /// The size and tag of the object under `key`, if there is one.
+    fn head(&mut self, key: &str) -> Result<Option<(u64, Option<String>)>>;
+    /// Stores each file under its key - several at once where that helps -
+    /// unless something is under that key already: nothing is ever written
+    /// over.
+    fn upload(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<Vec<Put>>;
     /// Fetches each key into its file.
-    fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()>;
+    fn download(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<()>;
+    /// Reads each object and tells what its content hashes to - nothing for
+    /// a key that has no object.
+    fn digest(&mut self, keys: &[String], watch: &Watch) -> Result<Vec<Option<BlobId>>>;
+}
+
+/// Runs `work` on every item, several at a time, and returns what it made
+/// of each, in order.
+fn each_of<T: Sync, R: Send>(
+    items: &[T],
+    watch: &Watch,
+    work: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let numbered: Vec<(usize, &T)> = items.iter().enumerate().collect();
+    let made: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    parallel(TRANSFERS, &numbered, |(index, item)| {
+        watch(Step::Started(*index));
+        let result = work(item)?;
+        *made[*index].lock().expect("made") = Some(result);
+        watch(Step::Finished(*index));
+        Ok(())
+    })?;
+    Ok(made
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("made")
+                .expect("every item was worked on")
+        })
+        .collect())
 }
 
 // ---- a directory ----------------------------------------------------------
@@ -49,16 +114,39 @@ impl Dir {
     }
 
     /// Writes through a temporary name, so an object is there whole or not
-    /// at all.
-    fn place(&self, key: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+    /// at all. With `over` it replaces what is there; without, it leaves it.
+    fn place(
+        &self,
+        key: &str,
+        over: bool,
+        write: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<Put> {
         let target = self.root.join(key);
+        if !over && target.symlink_metadata().is_ok() {
+            return Ok(Put::Exists);
+        }
         fs::create_dir_all(target.parent().expect("key has a parent"))?;
         let n = self.staged.fetch_add(1, Ordering::Relaxed);
         let staged = self
             .root
             .join(format!("{INCOMING}{}.{n}", std::process::id()));
         write(&staged)?;
-        Ok(fs::rename(&staged, &target)?)
+        if over {
+            fs::rename(&staged, &target)?;
+            return Ok(Put::Stored(None));
+        }
+        // A link is made only if the name is free, whoever else is writing.
+        let put = match fs::hard_link(&staged, &target) {
+            Ok(()) => Put::Stored(None),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Put::Exists,
+            // No links on this filesystem: the name was free a moment ago.
+            Err(_) => {
+                fs::rename(&staged, &target)?;
+                return Ok(Put::Stored(None));
+            }
+        };
+        fs::remove_file(&staged)?;
+        Ok(put)
     }
 }
 
@@ -80,7 +168,7 @@ impl Objects for Dir {
                     && let Some(key) = rel.to_str()
                     && !key.starts_with(INCOMING)
                 {
-                    keys.push((key.to_string(), entry.metadata()?.len()));
+                    keys.push((key.to_string(), entry.metadata()?.len(), None));
                     if keys.len() >= LIST_BATCH {
                         each(std::mem::take(&mut keys))?;
                     }
@@ -99,20 +187,57 @@ impl Objects for Dir {
     }
 
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<()> {
-        self.place(key, |staged| fs::write(staged, &bytes))
+        self.place(key, true, |staged| fs::write(staged, &bytes))?;
+        Ok(())
     }
 
-    fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
-        parallel(TRANSFERS, files, |(key, path)| {
-            self.place(key, |staged| fs::copy(path, staged).map(|_| ()))
+    fn head(&mut self, key: &str) -> Result<Option<(u64, Option<String>)>> {
+        match fs::metadata(self.root.join(key)) {
+            Ok(meta) => Ok(Some((meta.len(), None))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn upload(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<Vec<Put>> {
+        each_of(files, watch, |(key, path)| {
+            self.place(key, false, |staged| copy(path, staged, watch))
+                .with_context(|| format!("storing {key}"))
         })
     }
 
-    fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
-        parallel(TRANSFERS, files, |(key, path)| {
-            fs::copy(self.root.join(key), path).with_context(|| format!("fetching {key}"))?;
-            Ok(())
+    fn download(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<()> {
+        each_of(files, watch, |(key, path)| {
+            copy(&self.root.join(key), path, watch).with_context(|| format!("fetching {key}"))
+        })?;
+        Ok(())
+    }
+
+    fn digest(&mut self, keys: &[String], watch: &Watch) -> Result<Vec<Option<BlobId>>> {
+        each_of(keys, watch, |key| {
+            let path = self.root.join(key);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            Ok(Some(
+                hash_file_watched(&path, &|n| watch(Step::Moved(n)))?.0,
+            ))
         })
+    }
+}
+
+/// Copies a file, telling how it goes.
+fn copy(from: &Path, to: &Path, watch: &Watch) -> std::io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut target = fs::File::create(to)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let n = source.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(());
+        }
+        target.write_all(&buffer[..n])?;
+        watch(Step::Moved(n as u64));
     }
 }
 
@@ -170,14 +295,37 @@ impl S3 {
     }
 }
 
-async fn upload_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
+/// Uploads a file unless its key is taken. The store is asked first, so a
+/// name that was taken before is found whatever the store supports. The
+/// upload of a file that fits one request is also made conditional: a store
+/// that honours that refuses it if someone took the name in the meantime.
+/// Not every store does (rclone's S3 server writes over it), and a larger
+/// file has no such guard; what is left is the moment between asking and
+/// writing, and `fsck` of the store notices by the tag if anything was
+/// written over in it.
+async fn upload_one(store: &AmazonS3, key: Key, path: &Path, watch: &Watch<'_>) -> Result<Put> {
+    match store.head(&key).await {
+        Ok(_) => return Ok(Put::Exists),
+        Err(object_store::Error::NotFound { .. }) => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len() as usize;
     if size <= PART {
         let mut bytes = Vec::with_capacity(size);
         file.read_to_end(&mut bytes).await?;
-        store.put(&key, bytes.into()).await?;
-        return Ok(());
+        let options = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        return match store.put_opts(&key, bytes.into(), options).await {
+            Ok(put) => {
+                watch(Step::Moved(size as u64));
+                Ok(Put::Stored(tag(put.e_tag)))
+            }
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(Put::Exists),
+            Err(e) => Err(e.into()),
+        };
     }
     let mut upload = WriteMultipart::new_with_chunk_size(store.put_multipart(&key).await?, PART);
     let mut buffer = vec![0u8; 1024 * 1024];
@@ -188,19 +336,34 @@ async fn upload_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
         }
         upload.wait_for_capacity(4).await?;
         upload.write(&buffer[..n]);
+        watch(Step::Moved(n as u64));
     }
-    upload.finish().await?;
-    Ok(())
+    Ok(Put::Stored(tag(upload.finish().await?.e_tag)))
 }
 
-async fn download_one(store: &AmazonS3, key: Key, path: &Path) -> Result<()> {
+async fn download_one(store: &AmazonS3, key: Key, path: &Path, watch: &Watch<'_>) -> Result<()> {
     let mut body = store.get(&key).await?.into_stream();
     let mut file = tokio::fs::File::create(path).await?;
     while let Some(chunk) = body.try_next().await? {
         file.write_all(&chunk).await?;
+        watch(Step::Moved(chunk.len() as u64));
     }
     file.flush().await?;
     Ok(())
+}
+
+async fn digest_one(store: &AmazonS3, key: Key, watch: &Watch<'_>) -> Result<Option<BlobId>> {
+    let mut body = match store.get(&key).await {
+        Ok(found) => found.into_stream(),
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut hasher = blake3::Hasher::new();
+    while let Some(chunk) = body.try_next().await? {
+        hasher.update(&chunk);
+        watch(Step::Moved(chunk.len() as u64));
+    }
+    Ok(Some(BlobId(*hasher.finalize().as_bytes())))
 }
 
 impl Objects for S3 {
@@ -218,7 +381,13 @@ impl Objects for S3 {
                 each(
                     metas
                         .into_iter()
-                        .map(|m| (m.location.as_ref()[strip..].to_string(), m.size))
+                        .map(|m| {
+                            (
+                                m.location.as_ref()[strip..].to_string(),
+                                m.size,
+                                tag(m.e_tag),
+                            )
+                        })
                         .collect(),
                 )?;
             }
@@ -245,39 +414,84 @@ impl Objects for S3 {
         })
     }
 
-    fn upload(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
+    fn head(&mut self, key: &str) -> Result<Option<(u64, Option<String>)>> {
+        let key = self.key(key)?;
+        self.runtime.block_on(async {
+            match self.store.head(&key).await {
+                Ok(meta) => Ok(Some((meta.size, tag(meta.e_tag)))),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    fn upload(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<Vec<Put>> {
         let store = &self.store;
         let jobs: Vec<_> = files
             .iter()
-            .map(|(key, path)| Ok((self.key(key)?, path)))
+            .enumerate()
+            .map(|(index, (key, path))| Ok((index, self.key(key)?, path)))
+            .collect::<Result<_>>()?;
+        let mut puts: Vec<(usize, Put)> = self.runtime.block_on(
+            stream::iter(jobs)
+                .map(|(index, key, path)| async move {
+                    watch(Step::Started(index));
+                    let put = upload_one(store, key, path, watch)
+                        .await
+                        .with_context(|| format!("uploading {}", path.display()))?;
+                    watch(Step::Finished(index));
+                    Ok::<_, anyhow::Error>((index, put))
+                })
+                .buffer_unordered(REQUESTS)
+                .try_collect(),
+        )?;
+        puts.sort_by_key(|(index, _)| *index);
+        Ok(puts.into_iter().map(|(_, put)| put).collect())
+    }
+
+    fn download(&mut self, files: &[(String, PathBuf)], watch: &Watch) -> Result<()> {
+        let store = &self.store;
+        let jobs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, (key, path))| Ok((index, self.key(key)?, path, key)))
             .collect::<Result<_>>()?;
         self.runtime.block_on(
             stream::iter(jobs)
-                .map(|(key, path)| async move {
-                    upload_one(store, key, path)
+                .map(|(index, key, path, name)| async move {
+                    watch(Step::Started(index));
+                    download_one(store, key, path, watch)
                         .await
-                        .with_context(|| format!("uploading {}", path.display()))
+                        .with_context(|| format!("fetching {name}"))?;
+                    watch(Step::Finished(index));
+                    Ok::<_, anyhow::Error>(())
                 })
                 .buffer_unordered(REQUESTS)
                 .try_collect::<()>(),
         )
     }
 
-    fn download(&mut self, files: &[(String, PathBuf)]) -> Result<()> {
+    fn digest(&mut self, keys: &[String], watch: &Watch) -> Result<Vec<Option<BlobId>>> {
         let store = &self.store;
-        let jobs: Vec<_> = files
+        let jobs: Vec<_> = keys
             .iter()
-            .map(|(key, path)| Ok((self.key(key)?, path, key)))
+            .enumerate()
+            .map(|(index, key)| Ok((index, self.key(key)?, key)))
             .collect::<Result<_>>()?;
-        self.runtime.block_on(
+        let mut found: Vec<(usize, Option<BlobId>)> = self.runtime.block_on(
             stream::iter(jobs)
-                .map(|(key, path, name)| async move {
-                    download_one(store, key, path)
+                .map(|(index, key, name)| async move {
+                    watch(Step::Started(index));
+                    let blob = digest_one(store, key, watch)
                         .await
-                        .with_context(|| format!("fetching {name}"))
+                        .with_context(|| format!("reading {name}"))?;
+                    watch(Step::Finished(index));
+                    Ok::<_, anyhow::Error>((index, blob))
                 })
                 .buffer_unordered(REQUESTS)
-                .try_collect::<()>(),
-        )
+                .try_collect(),
+        )?;
+        found.sort_by_key(|(index, _)| *index);
+        Ok(found.into_iter().map(|(_, blob)| blob).collect())
     }
 }

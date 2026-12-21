@@ -30,6 +30,11 @@ pub fn stat(meta: &fs::Metadata) -> (u64, i64) {
 }
 
 pub fn hash_file(path: &Path) -> Result<(BlobId, u64)> {
+    hash_file_watched(path, &|_| {})
+}
+
+/// Hashes a file, telling `read` of the bytes as they are read.
+pub fn hash_file_watched(path: &Path, read: &dyn Fn(u64)) -> Result<(BlobId, u64)> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0u8; BUFFER];
@@ -41,6 +46,7 @@ pub fn hash_file(path: &Path) -> Result<(BlobId, u64)> {
         }
         hasher.update(&buffer[..n]);
         size += n as u64;
+        read(n as u64);
     }
     Ok((BlobId(*hasher.finalize().as_bytes()), size))
 }

@@ -22,13 +22,15 @@
 //! blob goes beside the old one with part of its id in the name
 //! (`Photo.3f2a91c0.jpg`) rather than over it.
 
-use crate::model::{BlobId, Entry, Event, Info, RepoId, VersionVector};
-use crate::objects::Objects;
+use crate::model::{BlobId, Entry, Event, Info, Place, RepoId, VersionVector};
+use crate::objects::{Objects, Put, Step};
 use crate::remote::{Remote, Wanted};
-use crate::repo::Repo;
+use crate::repo::{Repo, display};
 use crate::store::CHUNK;
+use crate::ui::{Named, Ui, Unit};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 const ID: &str = ".amb/id";
 const LOG: &str = ".amb/log/";
@@ -186,7 +188,7 @@ impl Bucket {
         if self.segments.is_none() {
             let mut segments: BTreeMap<RepoId, Vec<Segment>> = BTreeMap::new();
             self.objects.list(LOG, &mut |keys| {
-                for (key, _) in keys {
+                for (key, _, _) in keys {
                     let parsed = (|| {
                         let mut parts = key.strip_prefix(LOG)?.split('/');
                         let origin = RepoId(unhex(parts.next()?)?);
@@ -236,6 +238,48 @@ impl Bucket {
                 name
             })
             .collect())
+    }
+
+    /// A blob was to go up as `name`, and something is there that nobody
+    /// has told this repository about: another repository got there first,
+    /// an earlier upload was cut short before it was recorded, or a file was
+    /// put there by hand. If it is this very content, it is taken as the
+    /// upload. If not, it is left alone and the blob goes beside it under a
+    /// name of its own.
+    fn settle_name(&mut self, from: &Repo, w: &Wanted, name: String) -> Result<Place> {
+        if let Some(place) = self.holds(w, &name)? {
+            let blob = w.blob;
+            from.ui
+                .log(|| format!("{name} was in the store already and is {blob}"));
+            return Ok(place);
+        }
+        let beside = distinct_name(&name, &w.blob);
+        from.ui.print(&format!(
+            "{name} is taken in the store by other content; storing {} as {beside}",
+            display(&w.path)
+        ));
+        let file = [(beside.clone(), from.blob_path(&w.blob))];
+        match self.objects.upload(&file, &|_| {})?.remove(0) {
+            Put::Stored(tag) => Ok(Place { name: beside, tag }),
+            Put::Exists => self.holds(w, &beside)?.with_context(|| {
+                format!("{name} and {beside} are both taken in the store by other content")
+            }),
+        }
+    }
+
+    /// Where `name` is, if what is there is the content of `w` - read back
+    /// and hashed, not taken on anyone's word.
+    fn holds(&mut self, w: &Wanted, name: &str) -> Result<Option<Place>> {
+        let Some((size, tag)) = self.objects.head(name)? else {
+            return Ok(None);
+        };
+        if size != w.size || self.objects.digest(&[name.to_string()], &|_| {})?[0] != Some(w.blob) {
+            return Ok(None);
+        }
+        Ok(Some(Place {
+            name: name.to_string(),
+            tag,
+        }))
     }
 
     /// The first thing a repository records about a store is its name.
@@ -331,19 +375,24 @@ impl Remote for Bucket {
                 .zip(&names)
                 .map(|(w, name)| (name.clone(), from.blob_path(&w.blob)))
                 .collect();
-            self.objects.upload(&files)?;
+            let puts = self.objects.upload(&files, &watching(&from.ui, batch))?;
 
             let mut events = Vec::with_capacity(batch.len() + 1);
             self.introduce(from, &mut events)?;
-            events.extend(batch.iter().zip(names).map(|(w, name)| Event::Blob {
-                repo: self.info.id,
-                blob: w.blob,
-                size: w.size,
-                present: true,
-                at: Some(name),
-            }));
+            for ((w, name), put) in batch.iter().zip(names).zip(puts) {
+                let place = match put {
+                    Put::Stored(tag) => Place { name, tag },
+                    Put::Exists => self.settle_name(from, w, name)?,
+                };
+                events.push(Event::Blob {
+                    repo: self.info.id,
+                    blob: w.blob,
+                    size: w.size,
+                    present: true,
+                    at: Some(place),
+                });
+            }
             from.store.append(events, &[])?;
-            from.ui.inc(batch.iter().map(|w| w.size).sum());
         }
         Ok(())
     }
@@ -355,77 +404,165 @@ impl Remote for Bucket {
                 .iter()
                 .zip(into.store.get_blobs(&keys)?)
                 .map(|(w, state)| {
-                    let name = state.and_then(|s| s.at).with_context(|| {
-                        format!("the store does not record where it keeps blob {}", w.blob)
-                    })?;
+                    let name = state
+                        .and_then(|s| s.at)
+                        .map(|at| at.name)
+                        .with_context(|| {
+                            format!("the store does not record where it keeps blob {}", w.blob)
+                        })?;
                     Ok((name, into.blobs.staging_path()?))
                 })
                 .collect::<Result<_>>()?;
-            self.objects.download(&files)?;
+            self.objects.download(&files, &watching(&into.ui, batch))?;
             crate::repo::parallel(
                 num_cpus::get(),
                 &batch.iter().zip(&files).collect::<Vec<_>>(),
-                |(w, (_, staged))| {
-                    into.blobs.adopt(&w.blob, staged)?;
-                    into.ui.inc(w.size);
-                    Ok(())
-                },
+                |(w, (_, staged))| into.blobs.adopt(&w.blob, staged),
             )?;
         }
         Ok(())
     }
 
     /// Compares what is recorded with what is listed: every blob has to be
-    /// there under its name, at its size. Content is not read back. The
-    /// listing is laid out in the repository's working space, not in memory.
-    fn verify(&mut self, local: &Repo) -> Result<(u64, u64)> {
+    /// there under its name, at its size, and - where the store gave one when
+    /// the blob went up - under the same tag, which a store changes when an
+    /// object is replaced. With `deep` every object is read as well and has
+    /// to hash to its blob. The listing is laid out in the repository's
+    /// working space, not in memory.
+    fn verify(&mut self, local: &Repo, deep: bool) -> Result<(u64, u64)> {
         let key = |name: &str| [b"l", name.as_bytes()].concat();
+        let row = |size: u64, tag: &Option<String>| {
+            [
+                &size.to_be_bytes()[..],
+                tag.as_deref().unwrap_or("").as_bytes(),
+            ]
+            .concat()
+        };
         local.store.scratch_clear()?;
         self.objects.list("", &mut |listed| {
             let mut rows = Vec::with_capacity(listed.len());
-            for (name, size) in listed {
+            for (name, size, tag) in listed {
                 // Some S3-compatible servers list keys URL-encoded whether
                 // asked to or not. A name is looked for under both readings.
                 if let Some(decoded) = url_decoded(&name) {
-                    rows.push((key(&decoded), size.to_be_bytes().to_vec()));
+                    rows.push((key(&decoded), row(size, &tag)));
                 }
-                rows.push((key(&name), size.to_be_bytes().to_vec()));
+                rows.push((key(&name), row(size, &tag)));
             }
             local.store.scratch_put(&rows)
         })?;
 
         let (mut checked, mut lost) = (0u64, 0u64);
         let me = self.info.id;
+        if deep {
+            let name = &self.info.name;
+            local.ui.phase(&format!("reading {name}"), Unit::Bytes);
+            local.store.blobs_of(&me, &mut |recorded| {
+                let bytes = recorded.iter().map(|(_, state)| state.size).sum();
+                local.ui.grow(recorded.len() as u64, bytes);
+                Ok(())
+            })?;
+        }
+        let objects = &mut self.objects;
         local.store.blobs_of(&me, &mut |recorded| {
             let names: Vec<Vec<u8>> = recorded
                 .iter()
-                .map(|(_, state)| key(state.at.as_deref().unwrap_or("")))
+                .map(|(_, state)| key(state.at.as_ref().map_or("", |at| &at.name)))
                 .collect();
             let listed = local.store.scratch_get(&names)?;
-            let gone: Vec<Event> = recorded
+            // What is wrong with each, if anything.
+            let mut wrong: Vec<Option<&str>> = recorded
                 .iter()
                 .zip(listed)
-                .filter(|((_, state), listed)| {
-                    state.at.is_none() || listed.as_deref() != Some(&state.size.to_be_bytes()[..])
+                .map(|((_, state), listed)| {
+                    let (Some(at), Some(listed)) = (&state.at, listed) else {
+                        return Some("missing");
+                    };
+                    let (size, tag) = listed.split_at(8);
+                    let same_tag = match &at.tag {
+                        Some(recorded) if !tag.is_empty() => recorded.as_bytes() == tag,
+                        _ => true,
+                    };
+                    (size != state.size.to_be_bytes() || !same_tag).then_some("altered")
                 })
-                .map(|((blob, state), _)| {
-                    local
-                        .ui
-                        .log(|| format!("blob {blob} is lost from the store"));
-                    Event::Blob {
+                .collect();
+            if deep {
+                let sound: Vec<usize> = (0..recorded.len())
+                    .filter(|i| wrong[*i].is_none())
+                    .collect();
+                let sizes: Vec<u64> = sound.iter().map(|i| recorded[*i].1.size).collect();
+                let keys: Vec<String> = sound
+                    .iter()
+                    .filter_map(|i| recorded[*i].1.at.as_ref().map(|at| at.name.clone()))
+                    .collect();
+                let watch = watching_named(&local.ui, &keys, &sizes);
+                let found = objects.digest(&keys, &watch)?;
+                for (i, found) in sound.into_iter().zip(found) {
+                    if found != Some(recorded[i].0) {
+                        wrong[i] = Some("corrupted");
+                    }
+                }
+            }
+            let mut gone = Vec::new();
+            for ((blob, state), wrong) in recorded.iter().zip(wrong) {
+                if let Some(wrong) = wrong {
+                    let name = state.at.as_ref().map_or("", |at| &at.name);
+                    local.ui.print(&format!("blob {wrong} {blob} {name}"));
+                    gone.push(Event::Blob {
                         repo: me,
                         blob: *blob,
                         size: state.size,
                         present: false,
                         at: state.at.clone(),
-                    }
-                })
-                .collect();
+                    });
+                }
+            }
             checked += recorded.len() as u64;
             lost += gone.len() as u64;
             local.store.append(gone, &[])
         })?;
+        local.ui.done();
         local.store.scratch_clear()?;
         Ok((checked, lost))
+    }
+}
+
+/// Shows a transfer of `batch` as it goes: bytes as they move, a line for
+/// each larger file while it is in flight, files as they finish.
+fn watching<'a>(ui: &'a Ui, batch: &'a [Wanted]) -> impl Fn(Step) + Sync + 'a {
+    let named: Mutex<HashMap<usize, Named<'a>>> = Mutex::new(HashMap::new());
+    move |step| match step {
+        Step::Started(index) => {
+            let w = &batch[index];
+            if let Some(line) = ui.named(w.size, || display(&w.path).to_string()) {
+                named.lock().expect("named").insert(index, line);
+            }
+        }
+        Step::Moved(bytes) => ui.advance(bytes),
+        Step::Finished(index) => {
+            named.lock().expect("named").remove(&index);
+            ui.file();
+        }
+    }
+}
+
+/// The same for objects known by their names alone.
+fn watching_named<'a>(
+    ui: &'a Ui,
+    names: &'a [String],
+    sizes: &'a [u64],
+) -> impl Fn(Step) + Sync + 'a {
+    let named: Mutex<HashMap<usize, Named<'a>>> = Mutex::new(HashMap::new());
+    move |step| match step {
+        Step::Started(index) => {
+            if let Some(line) = ui.named(sizes[index], || names[index].clone()) {
+                named.lock().expect("named").insert(index, line);
+            }
+        }
+        Step::Moved(bytes) => ui.advance(bytes),
+        Step::Finished(index) => {
+            named.lock().expect("named").remove(&index);
+            ui.file();
+        }
     }
 }

@@ -15,7 +15,7 @@
 //! single writer: it commits what was learned in batches.
 
 use crate::model::{BlobId, Event, FileState, RelPath, Seen};
-use crate::repo::{DIR, Repo, hash_file, stat};
+use crate::repo::{DIR, Repo, display, hash_file_watched, stat};
 use crate::store::CHUNK;
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -259,7 +259,7 @@ fn classify(
                     hashed: false,
                 }),
                 _ => {
-                    repo.ui.grow(found.size);
+                    repo.ui.grow(1, found.size);
                     let job = Job {
                         found,
                         tracked,
@@ -293,7 +293,10 @@ fn work(repo: &Repo, mode: Mode, rx: Receiver<Job>, done: Sender<Vec<Done>>) -> 
         let (disk, size, hashed) = match disk {
             Some(disk) => (disk, found.size, false),
             None => {
-                let (disk, size) = hash_file(&abs)?;
+                let _named = repo
+                    .ui
+                    .named(found.size, || display(&found.path).to_string());
+                let (disk, size) = hash_file_watched(&abs, &|n| repo.ui.advance(n))?;
                 (disk, size, true)
             }
         };
@@ -305,7 +308,10 @@ fn work(repo: &Repo, mode: Mode, rx: Receiver<Job>, done: Sender<Vec<Done>>) -> 
             repo.blobs.store_file(&abs, &disk)?;
             repo.ui.log(|| format!("added {} as {disk}", abs.display()));
         }
-        repo.ui.inc(found.size);
+        match hashed {
+            true => repo.ui.file(),
+            false => repo.ui.inc(found.size),
+        }
 
         let finished = Done {
             item: Item {

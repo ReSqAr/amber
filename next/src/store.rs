@@ -404,8 +404,8 @@ impl Store {
                 }
                 // A name, once used, stays used: nothing is ever uploaded
                 // over it, whatever became of the blob.
-                if let (true, Some(name)) = (present, at) {
-                    batch.put_cf(self.cf(NAMES), name_key(&repo, name), blob.0);
+                if let (true, Some(place)) = (present, at) {
+                    batch.put_cf(self.cf(NAMES), name_key(&repo, &place.name), blob.0);
                 }
             }
         }

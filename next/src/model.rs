@@ -67,7 +67,7 @@ pub enum Event {
         blob: BlobId,
         size: u64,
         present: bool,
-        at: Option<String>,
+        at: Option<Place>,
     },
     /// What `repo` is called.
     Repo { repo: RepoId, name: String },
@@ -109,9 +109,19 @@ pub struct BlobState {
     pub stamp: Stamp,
     pub size: u64,
     pub present: bool,
-    /// Where a store keeps the blob: the name its file had when it was
-    /// uploaded. A repository keeps blobs by id and records nothing here.
-    pub at: Option<String>,
+    /// Where a store keeps the blob. A repository keeps blobs by id and
+    /// records nothing here.
+    pub at: Option<Place>,
+}
+
+/// Where a store keeps a blob.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// The name its file had when it was uploaded.
+    pub name: String,
+    /// What the store said identifies the object it took - an ETag. If the
+    /// object is ever replaced, the store reports another one.
+    pub tag: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
